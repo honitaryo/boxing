@@ -1,0 +1,276 @@
+import { WORLD_W, WORLD_H, PLAYER_SPEED, PUNCH_RANGE, MAX_ROUNDS } from './config.js';
+import { log } from './utils.js';
+import { InputManager } from './input.js';
+import { Entity } from './entity.js';
+import { AIController } from './ai.js';
+import { GameMap } from './map.js';
+import { HD2DRenderer } from './renderer.js';
+import { createLevel } from './levels/registry.js';
+
+export class Game {
+  constructor(levelId = 'plaza') {
+    this.canvas = document.getElementById('gameCanvas');
+    this.input = new InputManager();
+    this.renderer = new HD2DRenderer(this.canvas);
+    this.levelId = levelId;
+    this.level = createLevel(levelId);
+    this.map = new GameMap(this.level);
+    this.renderer.bake(this.map, this.level);
+
+    this.entities = [];
+    this.players = [];
+    this.aiControllers = [];
+    this.state = 'menu';
+    this.round = 1;
+    this.scores = [0, 0, 0, 0];
+    this.playerCount = 2;
+    this.networkMode = false;
+    this.isHost = false;
+    this.winner = null;
+    this.gameLoopId = null;
+    this.roundReason = '';
+  }
+
+  startLocal(count) {
+    this.playerCount = count;
+    this.networkMode = false;
+    this.initRound();
+    document.getElementById('mainMenu').classList.add('hidden');
+    document.getElementById('networkPanel').classList.remove('active');
+    if (document.activeElement?.blur) document.activeElement.blur();
+    this.state = 'playing';
+    this.updateHUD();
+    this.gameLoop();
+  }
+
+  initRound() {
+    this.entities = [];
+    this.players = [];
+    this.aiControllers = [];
+    this.winner = null;
+    this.roundReason = '';
+    document.getElementById('winnerBanner').style.display = 'none';
+
+    const aiCount = this.level.aiCount || 28;
+    for (let i = 0; i < aiCount; i++) {
+      let x, y;
+      do {
+        x = 100 + Math.random() * (WORLD_W - 200);
+        y = 100 + Math.random() * (WORLD_H - 200);
+      } while (this.map.checkCollision(x, y, 15));
+      const ai = new Entity(x, y, 'ai');
+      this.entities.push(ai);
+      this.aiControllers.push(new AIController(ai, { mode: this.level.aiMode || 'normal' }));
+    }
+
+    for (let i = 0; i < this.playerCount; i++) {
+      let x, y;
+      do {
+        x = 200 + i * 300 + Math.random() * 100;
+        y = 200 + Math.random() * (WORLD_H - 400);
+      } while (this.map.checkCollision(x, y, 15));
+      const p = new Entity(x, y, 'player');
+      p.color = this.input.players[i].color;
+      p.playerIdx = i;
+      p.name = this.input.players[i].name;
+      p.penalty = 0;
+      p.meta = {};
+      this.entities.push(p);
+      this.players.push(p);
+    }
+
+    this.level.onRoundStart(this);
+    this.updateRoundInfo();
+  }
+
+  updateRoundInfo() {
+    const el = document.getElementById('roundInfo');
+    el.textContent = `${this.level.name} · 第 ${this.round}/${MAX_ROUNDS} 回合`;
+    const hint = document.getElementById('levelHint');
+    if (hint) hint.textContent = this.level.getHint(this);
+  }
+
+  update() {
+    if (this.state !== 'playing') return;
+    const skipLocalInput = this.networkMode && !this.isHost;
+
+    let aliveCount = 0;
+    let lastAlive = null;
+
+    for (const p of this.players) {
+      if (p.state === 'ko') continue;
+      aliveCount++;
+      lastAlive = p;
+
+      if (p.state === 'stun') {
+        p.update();
+        this.map.resolveCollision(p, 12);
+        continue;
+      }
+
+      if (!skipLocalInput && !(this.networkMode && this.isHost && p.playerIdx !== 0)) {
+        let input = this.input.getVector(p.playerIdx);
+        input = this.level.filterPlayerInput(p, input, this) || input;
+        p.vx = input.vx * PLAYER_SPEED;
+        p.vy = input.vy * PLAYER_SPEED;
+        if (input.punch && p.punch()) {
+          this.renderer.shake = 3;
+          this.checkPunchHit(p);
+        }
+      }
+
+      p.update();
+      this.map.resolveCollision(p, 12);
+    }
+
+    for (let i = 0; i < this.aiControllers.length; i++) {
+      const ai = this.entities[i];
+      const punched = this.aiControllers[i].update(this.players);
+      ai.update();
+      this.map.resolveCollision(ai, 10);
+      if (punched) {
+        this.renderer.shake = 2;
+        this.checkPunchHit(ai);
+      }
+    }
+
+    const levelResult = this.level.update(this);
+    if (levelResult?.end) {
+      this.winner = levelResult.winner || null;
+      this.roundReason = levelResult.reason || '';
+      if (this.winner) this.scores[this.winner.playerIdx]++;
+      this.endRound();
+      return;
+    }
+
+    if (this.players.length > 1 && aliveCount <= 1) {
+      this.winner = lastAlive || null;
+      if (this.winner) this.scores[this.winner.playerIdx]++;
+      this.roundReason = 'last';
+      this.endRound();
+      return;
+    }
+
+    this.updateHUD();
+    const hint = document.getElementById('levelHint');
+    if (hint) hint.textContent = this.level.getHint(this);
+    if (!skipLocalInput) this.input.update();
+  }
+
+  checkPunchHit(attacker) {
+    const punchPos = attacker.getPunchPos();
+    let best = null;
+    let bestDist = PUNCH_RANGE;
+    for (const target of this.entities) {
+      if (target === attacker || target.state === 'ko') continue;
+      const d = Math.hypot(punchPos.x - target.x, punchPos.y - target.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = target;
+      }
+    }
+    if (!best) return;
+
+    if (this.level.onPunchHit(this, attacker, best)) return;
+
+    if (best.type === 'player') {
+      best.knockout();
+      this.renderer.shake = 8;
+    } else {
+      attacker.stun();
+      this.renderer.shake = 5;
+    }
+  }
+
+  endRound() {
+    this.state = 'ended';
+    const banner = document.getElementById('winnerBanner');
+    if (this.winner) {
+      const extra = this.roundReason === 'escape' ? '（寿司逃脱）' : '';
+      banner.innerHTML = `<div>${this.winner.name} 获胜!${extra}</div><div style="font-size:11px;margin-top:8px;color:#fff;">第 ${this.round} 回合结束</div>`;
+      banner.style.color = this.winner.color;
+    } else {
+      banner.innerHTML = `<div>平局!</div><div style="font-size:11px;margin-top:8px;">第 ${this.round} 回合结束</div>`;
+      banner.style.color = '#fff';
+    }
+    banner.style.display = 'block';
+
+    setTimeout(() => {
+      this.round++;
+      if (this.round > MAX_ROUNDS) {
+        this.showFinalWinner();
+      } else {
+        // 新回合可换关卡实例重置状态
+        this.level = createLevel(this.levelId);
+        this.map = new GameMap(this.level);
+        this.renderer.bake(this.map, this.level);
+        this.initRound();
+        this.state = 'playing';
+        banner.style.display = 'none';
+      }
+    }, 2800);
+  }
+
+  showFinalWinner() {
+    let maxScore = -1, winnerIdx = -1, tie = false;
+    for (let i = 0; i < this.playerCount; i++) {
+      // 惩罚分轻微影响最终分
+      const adj = this.scores[i] - Math.floor((this.players[i]?.penalty || 0) * 0);
+      if (adj > maxScore) { maxScore = adj; winnerIdx = i; tie = false; }
+      else if (adj === maxScore) tie = true;
+    }
+    const banner = document.getElementById('winnerBanner');
+    if (tie) {
+      banner.innerHTML = `<div>最终平局!</div>`;
+      banner.style.color = '#fff';
+    } else {
+      const name = this.input.players[winnerIdx].name;
+      banner.innerHTML = `<div>冠军 ${name}!</div><div style="font-size:11px;margin-top:8px;">得分 ${this.scores[winnerIdx]}</div>`;
+      banner.style.color = this.input.players[winnerIdx].color;
+    }
+    setTimeout(() => this.returnToMenu(), 4000);
+  }
+
+  updateHUD() {
+    const hud = document.getElementById('hud');
+    hud.innerHTML = '';
+    for (let i = 0; i < this.playerCount; i++) {
+      const p = this.players[i];
+      const div = document.createElement('div');
+      let cls = 'player-hud ';
+      if (!p || p.state === 'ko') cls += 'dead';
+      else if (p.state === 'stun') cls += 'stun';
+      else if (p.isExposed) cls += 'exposed';
+      else cls += 'alive';
+      div.className = cls;
+      div.style.color = this.input.players[i].color;
+      const sushi = p?.meta?.sushi != null ? ` 🍣${p.meta.sushi}` : '';
+      const pen = p?.penalty ? ` !${Math.floor(p.penalty)}` : '';
+      div.innerHTML = `${this.input.players[i].name}<br>${this.scores[i]}${sushi}${pen}`;
+      hud.appendChild(div);
+    }
+  }
+
+  render() {
+    this.renderer.render(this.map, this.entities, this.players, this.level, this);
+  }
+
+  gameLoop() {
+    if (this.state === 'menu') return;
+    this.update();
+    this.render();
+    this.gameLoopId = requestAnimationFrame(() => this.gameLoop());
+  }
+
+  returnToMenu() {
+    if (this.gameLoopId) cancelAnimationFrame(this.gameLoopId);
+    this.state = 'menu';
+    this.round = 1;
+    this.scores = [0, 0, 0, 0];
+    document.getElementById('mainMenu').classList.remove('hidden');
+    document.getElementById('winnerBanner').style.display = 'none';
+    document.getElementById('networkPanel').classList.remove('active');
+    const hint = document.getElementById('levelHint');
+    if (hint) hint.textContent = '';
+  }
+}
