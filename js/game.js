@@ -1,5 +1,4 @@
 import { WORLD_W, WORLD_H, PLAYER_SPEED, PUNCH_RANGE, MAX_ROUNDS } from './config.js';
-import { log } from './utils.js';
 import { InputManager } from './input.js';
 import { Entity } from './entity.js';
 import { AIController } from './ai.js';
@@ -26,6 +25,7 @@ export class Game {
     this.playerCount = 2;
     this.networkMode = false;
     this.isHost = false;
+    this.network = null;
     this.winner = null;
     this.gameLoopId = null;
     this.roundReason = '';
@@ -34,9 +34,26 @@ export class Game {
   startLocal(count) {
     this.playerCount = count;
     this.networkMode = false;
+    this.isHost = false;
+    this.network = null;
     this.initRound();
     document.getElementById('mainMenu').classList.add('hidden');
     document.getElementById('networkPanel').classList.remove('active');
+    if (document.activeElement?.blur) document.activeElement.blur();
+    this.state = 'playing';
+    this.updateHUD();
+    this.gameLoop();
+  }
+
+  /** 局域网开局：Host 权威模拟，Guest 只渲染同步状态 */
+  startNetwork(isHost, network) {
+    this.playerCount = 2;
+    this.networkMode = true;
+    this.isHost = isHost;
+    this.network = network;
+    this.initRound();
+    document.getElementById('mainMenu').classList.add('hidden');
+    document.getElementById('networkPanel').classList.add('active');
     if (document.activeElement?.blur) document.activeElement.blur();
     this.state = 'playing';
     this.updateHUD();
@@ -85,14 +102,17 @@ export class Game {
 
   updateRoundInfo() {
     const el = document.getElementById('roundInfo');
-    el.textContent = `${this.level.name} · 第 ${this.round}/${MAX_ROUNDS} 回合`;
+    const netTag = this.networkMode ? (this.isHost ? ' · 局域网Host' : ' · 局域网Guest') : '';
+    el.textContent = `${this.level.name} · 第 ${this.round}/${MAX_ROUNDS} 回合${netTag}`;
     const hint = document.getElementById('levelHint');
     if (hint) hint.textContent = this.level.getHint(this);
   }
 
   update() {
     if (this.state !== 'playing') return;
-    const skipLocalInput = this.networkMode && !this.isHost;
+
+    // Guest：不跑模拟，只渲染主机快照
+    if (this.networkMode && !this.isHost) return;
 
     let aliveCount = 0;
     let lastAlive = null;
@@ -108,7 +128,18 @@ export class Game {
         continue;
       }
 
-      if (!skipLocalInput && !(this.networkMode && this.isHost && p.playerIdx !== 0)) {
+      const isRemoteP2 = this.networkMode && this.isHost && p.playerIdx === 1;
+      if (isRemoteP2) {
+        const remote = this.network?.consumeGuestInput?.();
+        if (remote) {
+          p.vx = (remote.vx || 0) * PLAYER_SPEED;
+          p.vy = (remote.vy || 0) * PLAYER_SPEED;
+          if (remote.punch && p.punch()) {
+            this.renderer.shake = 3;
+            this.checkPunchHit(p);
+          }
+        }
+      } else {
         let input = this.input.getVector(p.playerIdx);
         input = this.level.filterPlayerInput(p, input, this) || input;
         p.vx = input.vx * PLAYER_SPEED;
@@ -154,7 +185,7 @@ export class Game {
     this.updateHUD();
     const hint = document.getElementById('levelHint');
     if (hint) hint.textContent = this.level.getHint(this);
-    if (!skipLocalInput) this.input.update();
+    if (!this.networkMode || this.isHost) this.input.update();
   }
 
   checkPunchHit(attacker) {
@@ -195,12 +226,14 @@ export class Game {
     }
     banner.style.display = 'block';
 
+    // Guest 回合推进由 host 状态驱动
+    if (this.networkMode && !this.isHost) return;
+
     setTimeout(() => {
       this.round++;
       if (this.round > MAX_ROUNDS) {
         this.showFinalWinner();
       } else {
-        // 新回合可换关卡实例重置状态
         this.level = createLevel(this.levelId);
         this.map = new GameMap(this.level);
         this.renderer.bake(this.map, this.level);
@@ -214,8 +247,7 @@ export class Game {
   showFinalWinner() {
     let maxScore = -1, winnerIdx = -1, tie = false;
     for (let i = 0; i < this.playerCount; i++) {
-      // 惩罚分轻微影响最终分
-      const adj = this.scores[i] - Math.floor((this.players[i]?.penalty || 0) * 0);
+      const adj = this.scores[i];
       if (adj > maxScore) { maxScore = adj; winnerIdx = i; tie = false; }
       else if (adj === maxScore) tie = true;
     }
@@ -246,7 +278,8 @@ export class Game {
       div.style.color = this.input.players[i].color;
       const sushi = p?.meta?.sushi != null ? ` 🍣${p.meta.sushi}` : '';
       const pen = p?.penalty ? ` !${Math.floor(p.penalty)}` : '';
-      div.innerHTML = `${this.input.players[i].name}<br>${this.scores[i]}${sushi}${pen}`;
+      const role = this.networkMode ? (i === 0 ? ' (Host)' : ' (Guest)') : '';
+      div.innerHTML = `${this.input.players[i].name}${role}<br>${this.scores[i]}${sushi}${pen}`;
       hud.appendChild(div);
     }
   }
@@ -264,13 +297,23 @@ export class Game {
 
   returnToMenu() {
     if (this.gameLoopId) cancelAnimationFrame(this.gameLoopId);
+    this.gameLoopId = null;
     this.state = 'menu';
     this.round = 1;
     this.scores = [0, 0, 0, 0];
+    this.networkMode = false;
+    this.isHost = false;
+    if (this.network) {
+      this.network.cleanup();
+      this.network = null;
+    }
     document.getElementById('mainMenu').classList.remove('hidden');
     document.getElementById('winnerBanner').style.display = 'none';
     document.getElementById('networkPanel').classList.remove('active');
     const hint = document.getElementById('levelHint');
     if (hint) hint.textContent = '';
+    document.getElementById('hostStep')?.classList.add('hidden');
+    document.getElementById('guestStep')?.classList.add('hidden');
+    document.getElementById('lanSetup')?.classList.remove('hidden');
   }
 }

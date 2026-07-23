@@ -19,6 +19,9 @@
 
   <div class="network-panel" id="networkPanel">
     <div id="netStatus">等待连接...</div>
+    <div style="margin-top:6px;color:#99a;font-size:10px;">
+      Host=P1(WASD) · Guest=P2(WASD)
+    </div>
   </div>
 
   <div class="menu-overlay" id="mainMenu">
@@ -28,8 +31,8 @@
     <div class="mode-label">选择关卡 <span id="selectedLevelName" style="color:#e94560"></span></div>
     <div class="level-grid" id="levelGrid"></div>
 
-    <div class="mode-select">
-      <div class="mode-label">选择人数</div>
+    <div class="mode-select" id="lanSetup">
+      <div class="mode-label">选择人数 / 局域网</div>
       <div class="row-btns">
         <button class="menu-btn" id="btnLocal2" type="button">本地 2 人</button>
         <button class="menu-btn" id="btnLocal3" type="button">本地 3 人</button>
@@ -41,12 +44,33 @@
       </div>
     </div>
 
+    <div class="peer-step hidden" id="hostStep">
+      <h4>房主配置 · 关卡由你选定</h4>
+      <p class="peer-help">1. 点击生成连接码 → 2. 发给好友 → 3. 粘贴对方的 Answer → 开始</p>
+      <button class="menu-btn" id="btnCreateOffer" type="button" style="padding:8px 16px;font-size:9px;">生成连接码 (Offer)</button>
+      <textarea id="hostOffer" readonly placeholder="连接码将显示在这里…"></textarea>
+      <button class="copy-btn" id="btnCopyOffer" type="button">复制 Offer</button>
+      <h4 style="margin-top:10px;">粘贴好友的 Answer</h4>
+      <textarea id="hostAnswer" placeholder="粘贴 Guest 发来的 Answer…"></textarea>
+      <button class="menu-btn" id="btnAcceptAnswer" type="button" style="margin-top:6px;padding:8px 16px;font-size:9px;">确认连接</button>
+      <button class="copy-btn" id="btnHostBack" type="button" style="background:#445;">返回</button>
+    </div>
+
+    <div class="peer-step hidden" id="guestStep">
+      <h4>加入房间 · 将使用房主关卡</h4>
+      <p class="peer-help">1. 粘贴房主 Offer → 2. 生成 Answer → 3. 发回给房主，等待开局</p>
+      <textarea id="guestOffer" placeholder="粘贴 Host 的 Offer…"></textarea>
+      <button class="menu-btn" id="btnCreateAnswer" type="button" style="margin-top:6px;padding:8px 16px;font-size:9px;">生成 Answer</button>
+      <h4 style="margin-top:10px;">发给房主的 Answer</h4>
+      <textarea id="guestAnswer" readonly placeholder="Answer 将显示在这里…"></textarea>
+      <button class="copy-btn" id="btnCopyAnswer" type="button">复制 Answer</button>
+      <button class="copy-btn" id="btnGuestBack" type="button" style="background:#445;">返回</button>
+    </div>
+
     <div class="controls-info">
-      <span>P1</span> WASD · 空格出拳 &nbsp;|&nbsp;
-      <span>P2</span> 方向键 · 回车出拳 &nbsp;|&nbsp;
-      <span>P3</span> IJKL · O &nbsp;|&nbsp;
-      <span>P4</span> TFGH · Y<br>
-      <span>Esc</span> 返回菜单 · 新增关卡请在 <code>js/levels/</code> 继承 Level 并注册
+      <span>本地</span> P1 WASD+空格 · P2 方向键+回车 · P3 IJKL+O · P4 TFGH+Y<br>
+      <span>局域网</span> 双方均用 WASD+空格（Host=P1，Guest=P2）· WebRTC 点对点，无需服务器<br>
+      <span>Esc</span> 返回菜单
     </div>
   </div>
 </div>

@@ -52,7 +52,18 @@ export class MyLevel extends Level {
 }
 ```
 
-## 关卡一览
+## 局域网对战
+
+1. 双方打开同一页面（可用局域网 IP 访问 `http://<主机IP>:8080/`）
+2. **Host** 选关卡 →「局域网 Host」→ 生成 Offer → 复制发给好友
+3. **Guest** →「局域网 Guest」→ 粘贴 Offer → 生成 Answer → 发回 Host
+4. Host 粘贴 Answer →「确认连接」→ 通道打开后自动开局
+
+- 传输：WebRTC DataChannel（点对点，无需游戏服务器）
+- Host = P1，Guest = P2，双方均用 **WASD + 空格**
+- 关卡以 Host 选择为准（写入 Offer）
+
+模块：`js/network.js`
 
 | 关卡 | 玩法要点 |
 |------|----------|
