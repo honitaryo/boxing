@@ -9,6 +9,34 @@ export class PlazaLevel extends Level {
     this.name = '草地广场';
     this.description = '混入人群 · 出拳击倒真人 · 误击AI僵直 · 最后存活者获胜';
     this.aiMode = 'normal';
+    this.floorStyle = 'grass';
+    this.mapConfig = { trees: 16, rocks: 8, flowers: 50 };
+  }
+
+  buildMap(map) {
+    // 中央喷泉
+    map.props.push({ x: WORLD_W / 2, y: WORLD_H / 2, r: 36, solid: true, kind: 'fountain' });
+    // 长椅环绕
+    const benches = [
+      [480, 420], [1120, 420], [480, 780], [1120, 780],
+      [700, 300], [900, 300], [700, 900], [900, 900]
+    ];
+    for (const [x, y] of benches) {
+      map.props.push({ x, y, r: 22, solid: true, kind: 'bench' });
+    }
+    // 灌木丛
+    for (let i = 0; i < 10; i++) {
+      map.props.push({
+        x: 120 + (i % 5) * 320,
+        y: 140 + Math.floor(i / 5) * (WORLD_H - 280),
+        r: 18,
+        solid: true,
+        kind: 'bush'
+      });
+    }
+    // 指示牌
+    map.props.push({ x: 200, y: 200, r: 16, solid: true, kind: 'sign' });
+    map.props.push({ x: WORLD_W - 200, y: WORLD_H - 200, r: 16, solid: true, kind: 'sign' });
   }
 }
 
@@ -20,8 +48,9 @@ export class GymLevel extends Level {
     this.name = '健身房';
     this.description = '跟随教练指令行动；自由活动后会连发多条指令';
     this.aiMode = 'follow';
-    this.mapConfig = { trees: 4, rocks: 2, flowers: 8 };
-    this.floorPalette = ['#3a3a48', '#444456', '#505068', '#5a5a72', '#64647c'];
+    this.mapConfig = { trees: 0, rocks: 0, flowers: 0 };
+    this.floorPalette = ['#2e2e3a', '#383848', '#424256', '#4c4c64', '#565672'];
+    this.floorStyle = 'rubber';
     this.commands = [
       { id: 'up', label: '向前跑!', vx: 0, vy: -1, stop: false, punch: false },
       { id: 'down', label: '向后跑!', vx: 0, vy: 1, stop: false, punch: false },
@@ -40,12 +69,31 @@ export class GymLevel extends Level {
   }
 
   buildMap(map) {
+    // 器械架（上下两侧）
     for (let i = 0; i < 6; i++) {
       map.props.push({
-        x: 200 + i * 220, y: 180, r: 20, solid: true, kind: 'rack', color: '#888'
+        x: 200 + i * 220, y: 140, r: 22, solid: true, kind: 'rack'
       });
       map.props.push({
-        x: 200 + i * 220, y: WORLD_H - 180, r: 20, solid: true, kind: 'rack', color: '#888'
+        x: 200 + i * 220, y: WORLD_H - 140, r: 22, solid: true, kind: 'rack'
+      });
+    }
+    // 沙袋
+    for (let i = 0; i < 5; i++) {
+      map.props.push({
+        x: 280 + i * 260, y: WORLD_H / 2 - 80, r: 16, solid: true, kind: 'bag'
+      });
+      map.props.push({
+        x: 280 + i * 260, y: WORLD_H / 2 + 80, r: 16, solid: true, kind: 'bag'
+      });
+    }
+    // 休息长椅
+    for (let i = 0; i < 4; i++) {
+      map.props.push({
+        x: 160, y: 320 + i * 160, r: 20, solid: true, kind: 'bench'
+      });
+      map.props.push({
+        x: WORLD_W - 160, y: 320 + i * 160, r: 20, solid: true, kind: 'bench'
       });
     }
   }
@@ -153,8 +201,9 @@ export class PrisonLevel extends Level {
     this.name = '监狱';
     this.description = '躲避聚光灯；踩下按钮可暂时关灯';
     this.aiMode = 'normal';
-    this.mapConfig = { trees: 0, rocks: 6, flowers: 0 };
+    this.mapConfig = { trees: 0, rocks: 0, flowers: 0 };
     this.floorPalette = ['#2a2a32', '#32323c', '#3a3a46', '#424250', '#4a4a58'];
+    this.floorStyle = 'concrete';
     this.lights = [];
     this.buttons = [];
     this.lightsOffTimer = 0;
@@ -170,10 +219,33 @@ export class PrisonLevel extends Level {
     for (const b of this.buttons) {
       map.props.push({ ...b, solid: false, kind: 'button' });
     }
-    // 围墙柱
-    for (let i = 0; i < 10; i++) {
+    // 牢房铁栏（四周与中间）
+    for (let i = 0; i < 8; i++) {
+      map.props.push({ x: 180 + i * 180, y: 90, r: 20, solid: true, kind: 'bars' });
+      map.props.push({ x: 180 + i * 180, y: WORLD_H - 90, r: 20, solid: true, kind: 'bars' });
+    }
+    for (let i = 0; i < 6; i++) {
+      map.props.push({ x: 90, y: 200 + i * 150, r: 20, solid: true, kind: 'bars' });
+      map.props.push({ x: WORLD_W - 90, y: 200 + i * 150, r: 20, solid: true, kind: 'bars' });
+    }
+    // 石柱
+    for (let i = 0; i < 4; i++) {
       map.props.push({
-        x: 120 + i * 150, y: 100, r: 18, solid: true, kind: 'pillar', color: '#555'
+        x: 350 + (i % 2) * 900,
+        y: 350 + Math.floor(i / 2) * 500,
+        r: 22,
+        solid: true,
+        kind: 'pillar'
+      });
+    }
+    // 中间隔离栏
+    for (let i = 0; i < 5; i++) {
+      map.props.push({
+        x: WORLD_W / 2,
+        y: 280 + i * 140,
+        r: 18,
+        solid: true,
+        kind: 'bars'
       });
     }
   }

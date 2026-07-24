@@ -10,6 +10,7 @@ export class Level {
     this.aiMode = 'normal'; // normal | erratic | aggressive | follow
     this.mapConfig = { trees: 18, rocks: 10, flowers: 40 };
     this.floorPalette = null; // override grass tones
+    this.floorStyle = 'grass'; // grass | rubber | concrete | wood | metal | ruin | ring
   }
 
   /** 生成额外地图物件 */

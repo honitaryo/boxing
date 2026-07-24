@@ -2,6 +2,7 @@ import {
   CANVAS_W, CANVAS_H, WORLD_W, WORLD_H, TILE, COLORS
 } from './config.js';
 import { hash2, shadeColor, hexToRgb } from './utils.js';
+import { decorateFloor, drawProp, drawFlower } from './scenery.js';
 
 export class HD2DRenderer {
   constructor(canvas) {
@@ -30,7 +31,7 @@ export class HD2DRenderer {
   bake(gameMap, level = null) {
     this.bakeWorldLayer(gameMap, level);
     this.bakeTrees(gameMap);
-    this.bakeFxOverlay();
+    this.bakeFxOverlay(level);
   }
 
   bakeWorldLayer(gameMap, level) {
@@ -45,6 +46,8 @@ export class HD2DRenderer {
     const data = img.data;
     const tonesRGB = tones.map(hexToRgb);
     const blade = hexToRgb(COLORS.grassBlade);
+    const style = level?.floorStyle || 'grass';
+    const isGrass = style === 'grass' || style === 'ruin';
 
     for (let wy = 0; wy < WORLD_H; wy += TILE) {
       for (let wx = 0; wx < WORLD_W; wx += TILE) {
@@ -64,7 +67,7 @@ export class HD2DRenderer {
             i += 4;
           }
         }
-        if (n2 > 0.72 && !level?.floorPalette) {
+        if (n2 > 0.72 && isGrass && !level?.floorPalette) {
           const bx = wx + 1 + ((n * 5) | 0);
           const by = wy + 1 + ((n2 * 5) | 0);
           const h = 2 + (n2 > 0.9 ? 1 : 0);
@@ -78,26 +81,16 @@ export class HD2DRenderer {
     }
     ctx.putImageData(img, 0, 0);
 
-    if (!level || level.id === 'plaza') {
-      for (let i = 0; i < 5; i++) {
-        const dx = 200 + i * 300, dy = 150 + i * 180;
-        ctx.fillStyle = COLORS.dirt;
-        ctx.beginPath();
-        ctx.ellipse(dx, dy, 80, 50, i * 0.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
+    decorateFloor(ctx, style);
 
-    for (const f of gameMap.flowers) {
-      ctx.fillStyle = f.color;
-      ctx.fillRect(f.x - f.size / 2, f.y - f.size / 2, f.size, f.size);
-    }
+    for (const f of gameMap.flowers) drawFlower(ctx, f);
 
-    for (const p of gameMap.props) {
-      if (p.kind === 'button' || p.kind === 'exit') continue;
-      ctx.fillStyle = p.color || '#666';
-      ctx.fillRect(p.x - (p.r || 12), p.y - (p.r || 12), (p.r || 12) * 2, (p.r || 12) * 2);
-    }
+    // 静态道具按 Y 排序后烘焙进地面层
+    const props = gameMap.props
+      .filter(p => p.kind !== 'button' && p.kind !== 'exit')
+      .slice()
+      .sort((a, b) => a.y - b.y);
+    for (const p of props) drawProp(ctx, p);
 
     this.worldLayer = c;
   }
@@ -147,20 +140,32 @@ export class HD2DRenderer {
     }
   }
 
-  bakeFxOverlay() {
+  bakeFxOverlay(level = null) {
     const c = document.createElement('canvas');
     c.width = CANVAS_W;
     c.height = CANVAS_H;
     const ctx = c.getContext('2d');
+    const style = level?.floorStyle || 'grass';
+
+    // 按场景调整氛围光
+    let glow = 'rgba(255,240,180,0.08)';
+    let vigA = 0.4;
+    if (style === 'concrete') { glow = 'rgba(180,200,220,0.05)'; vigA = 0.55; }
+    if (style === 'rubber') { glow = 'rgba(255,120,100,0.06)'; vigA = 0.45; }
+    if (style === 'wood') { glow = 'rgba(255,200,120,0.1)'; vigA = 0.35; }
+    if (style === 'metal') { glow = 'rgba(160,200,220,0.07)'; vigA = 0.5; }
+    if (style === 'ruin') { glow = 'rgba(255,140,60,0.07)'; vigA = 0.48; }
+    if (style === 'ring') { glow = 'rgba(220,120,180,0.08)'; vigA = 0.5; }
+
     let grad = ctx.createRadialGradient(CANVAS_W * 0.7, CANVAS_H * 0.2, 50, CANVAS_W * 0.7, CANVAS_H * 0.2, CANVAS_W * 0.8);
-    grad.addColorStop(0, 'rgba(255,240,180,0.08)');
+    grad.addColorStop(0, glow);
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
     const vig = ctx.createRadialGradient(CANVAS_W / 2, CANVAS_H / 2, CANVAS_W * 0.3, CANVAS_W / 2, CANVAS_H / 2, CANVAS_W * 0.7);
     vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, 'rgba(0,0,0,0.4)');
+    vig.addColorStop(1, `rgba(0,0,0,${vigA})`);
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 

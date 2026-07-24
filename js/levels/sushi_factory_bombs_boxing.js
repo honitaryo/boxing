@@ -9,8 +9,9 @@ export class SushiLevel extends Level {
     this.name = '寿司店';
     this.description = '收集 4 个寿司并逃到出口得分（也可拳击击败对手）';
     this.aiMode = 'normal';
-    this.mapConfig = { trees: 2, rocks: 4, flowers: 12 };
+    this.mapConfig = { trees: 0, rocks: 0, flowers: 0 };
     this.floorPalette = ['#3a2820', '#4a3428', '#553c2e', '#604434', '#6b4c3a'];
+    this.floorStyle = 'wood';
     this.sushis = [];
     this.exit = { x: WORLD_W - 120, y: WORLD_H / 2, r: 55 };
     this.escaped = null;
@@ -18,12 +19,34 @@ export class SushiLevel extends Level {
 
   buildMap(map) {
     map.props.push({ x: this.exit.x, y: this.exit.y, r: this.exit.r, solid: false, kind: 'exit' });
-    // 吧台
-    for (let i = 0; i < 8; i++) {
+    // L 形吧台
+    for (let i = 0; i < 12; i++) {
       map.props.push({
-        x: 300 + i * 40, y: 200, r: 14, solid: true, kind: 'counter', color: '#6b4423'
+        x: 240 + i * 55, y: 160, r: 18, solid: true, kind: 'counter'
       });
     }
+    for (let i = 0; i < 5; i++) {
+      map.props.push({
+        x: 240, y: 200 + i * 45, r: 18, solid: true, kind: 'counter'
+      });
+    }
+    // 灯笼
+    for (let i = 0; i < 6; i++) {
+      map.props.push({
+        x: 320 + i * 200, y: 100, r: 12, solid: false, kind: 'lantern'
+      });
+      map.props.push({
+        x: 320 + i * 200, y: WORLD_H - 100, r: 12, solid: false, kind: 'lantern'
+      });
+    }
+    // 侧边矮桌（碰撞用小 counter）
+    for (let i = 0; i < 4; i++) {
+      map.props.push({
+        x: WORLD_W - 280, y: 280 + i * 160, r: 16, solid: true, kind: 'counter'
+      });
+    }
+    // 入口招牌
+    map.props.push({ x: 140, y: WORLD_H / 2, r: 18, solid: true, kind: 'sign' });
   }
 
   onRoundStart(game) {
@@ -105,19 +128,57 @@ export class FactoryLevel extends Level {
     this.name = '工厂';
     this.description = '机器人狂奔乱动；站着不动会被识破暴露';
     this.aiMode = 'erratic';
-    this.mapConfig = { trees: 0, rocks: 14, flowers: 0 };
+    this.mapConfig = { trees: 0, rocks: 0, flowers: 0 };
     this.floorPalette = ['#3a3a3a', '#444444', '#4e4e4e', '#585858', '#626262'];
+    this.floorStyle = 'metal';
   }
 
   buildMap(map) {
-    for (let i = 0; i < 12; i++) {
+    // 大型机床
+    for (let i = 0; i < 10; i++) {
       map.props.push({
-        x: 150 + (i % 6) * 250,
-        y: 250 + Math.floor(i / 6) * 500,
-        r: 30,
+        x: 180 + (i % 5) * 300,
+        y: 280 + Math.floor(i / 5) * 520,
+        r: 32,
         solid: true,
-        kind: 'machine',
-        color: '#6a7a8a'
+        kind: 'machine'
+      });
+    }
+    // 传送带
+    for (let i = 0; i < 4; i++) {
+      map.props.push({
+        x: 400 + i * 280,
+        y: WORLD_H / 2,
+        r: 28,
+        solid: true,
+        kind: 'conveyor'
+      });
+    }
+    // 管道
+    for (let i = 0; i < 6; i++) {
+      map.props.push({
+        x: 250 + i * 220,
+        y: 160,
+        r: 16,
+        solid: true,
+        kind: 'pipe'
+      });
+      map.props.push({
+        x: 250 + i * 220,
+        y: WORLD_H - 160,
+        r: 16,
+        solid: true,
+        kind: 'pipe'
+      });
+    }
+    // 木箱堆
+    for (let i = 0; i < 8; i++) {
+      map.props.push({
+        x: 120 + (i % 4) * 400,
+        y: 450 + Math.floor(i / 4) * 280,
+        r: 18,
+        solid: true,
+        kind: 'crate'
       });
     }
   }
@@ -156,9 +217,45 @@ export class BombsLevel extends Level {
     this.name = '炸弹危机';
     this.description = '躲避空袭炸弹；AI会躲开，你也必须躲开并伪装';
     this.aiMode = 'normal';
-    this.mapConfig = { trees: 8, rocks: 8, flowers: 10 };
+    this.mapConfig = { trees: 4, rocks: 4, flowers: 6 };
+    this.floorPalette = ['#3a3428', '#443c30', '#4e4638', '#585040', '#625a48'];
+    this.floorStyle = 'ruin';
     this.bombs = [];
     this.spawnTimer = 0;
+  }
+
+  buildMap(map) {
+    // 路障
+    for (let i = 0; i < 8; i++) {
+      map.props.push({
+        x: 200 + i * 160,
+        y: 220,
+        r: 18,
+        solid: true,
+        kind: 'barrier'
+      });
+      map.props.push({
+        x: 280 + i * 150,
+        y: WORLD_H - 220,
+        r: 18,
+        solid: true,
+        kind: 'barrier'
+      });
+    }
+    // 废墟碎石
+    for (let i = 0; i < 14; i++) {
+      map.props.push({
+        x: 150 + (i % 7) * 200,
+        y: 400 + Math.floor(i / 7) * 350,
+        r: 16,
+        solid: true,
+        kind: 'rubble'
+      });
+    }
+    // 残存木箱
+    map.props.push({ x: 300, y: 600, r: 18, solid: true, kind: 'crate' });
+    map.props.push({ x: 1100, y: 550, r: 18, solid: true, kind: 'crate' });
+    map.props.push({ x: 800, y: 850, r: 18, solid: true, kind: 'crate' });
   }
 
   onRoundStart(game) {
@@ -261,8 +358,35 @@ export class BoxingLevel extends Level {
     this.description = 'AI会主动出拳；被AI打中会扣分并暴露位置';
     this.aiMode = 'aggressive';
     this.aiCount = 32;
-    this.mapConfig = { trees: 6, rocks: 6, flowers: 6 };
+    this.mapConfig = { trees: 0, rocks: 0, flowers: 0 };
     this.floorPalette = ['#2a2030', '#342838', '#3e3040', '#483848', '#524050'];
+    this.floorStyle = 'ring';
+  }
+
+  buildMap(map) {
+    // 拳台四角立柱
+    const rw = 520, rh = 400;
+    const rx = (WORLD_W - rw) / 2, ry = (WORLD_H - rh) / 2;
+    const posts = [
+      [rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]
+    ];
+    for (const [x, y] of posts) {
+      map.props.push({ x, y, r: 16, solid: true, kind: 'ring_post' });
+    }
+    // 观众席
+    for (let i = 0; i < 10; i++) {
+      map.props.push({ x: 140 + i * 140, y: 55, r: 14, solid: true, kind: 'seat' });
+      map.props.push({ x: 140 + i * 140, y: WORLD_H - 55, r: 14, solid: true, kind: 'seat' });
+    }
+    for (let i = 0; i < 6; i++) {
+      map.props.push({ x: 55, y: 200 + i * 140, r: 14, solid: true, kind: 'seat' });
+      map.props.push({ x: WORLD_W - 55, y: 200 + i * 140, r: 14, solid: true, kind: 'seat' });
+    }
+    // 场外沙袋
+    map.props.push({ x: 200, y: 280, r: 14, solid: true, kind: 'bag' });
+    map.props.push({ x: WORLD_W - 200, y: 280, r: 14, solid: true, kind: 'bag' });
+    map.props.push({ x: 200, y: WORLD_H - 280, r: 14, solid: true, kind: 'bag' });
+    map.props.push({ x: WORLD_W - 200, y: WORLD_H - 280, r: 14, solid: true, kind: 'bag' });
   }
 
   onRoundStart(game) {
