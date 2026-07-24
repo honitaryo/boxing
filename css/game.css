@@ -326,12 +326,32 @@ canvas {
   background: #0a0a1a;
   border: 1px solid #334;
   color: #8f8;
-  font-size: 9px;
+  font-size: 11px;
   margin-top: 6px;
   resize: vertical;
   border-radius: 3px;
-  padding: 6px;
+  padding: 8px;
   font-family: monospace;
+  box-sizing: border-box;
+}
+
+.lan-primary {
+  padding: 10px 16px !important;
+  font-size: 11px !important;
+  width: 100%;
+  margin-top: 6px;
+}
+
+.lan-tip {
+  font-size: 11px;
+  color: #99aabb;
+  margin: 8px 0 4px;
+  line-height: 1.4;
+  min-height: 1.2em;
+}
+
+.lan-tip.ok {
+  color: #4ade80;
 }
 
 .copy-btn {

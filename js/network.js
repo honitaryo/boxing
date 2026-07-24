@@ -8,6 +8,52 @@ const ICE_SERVERS = {
   ]
 };
 
+function bytesToB64Url(bytes) {
+  let s = '';
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i++) s += String.fromCharCode(arr[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64UrlToBytes(str) {
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+  const bin = atob(b64 + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** 压缩连接码，方便复制粘贴；兼容旧版 JSON */
+export async function encodeSignal(obj) {
+  const json = JSON.stringify(obj);
+  try {
+    if (typeof CompressionStream !== 'undefined') {
+      const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+      const buf = await new Response(stream).arrayBuffer();
+      return 'U1.' + bytesToB64Url(new Uint8Array(buf));
+    }
+  } catch (_) { /* fall through */ }
+  return 'U0.' + bytesToB64Url(new TextEncoder().encode(json));
+}
+
+export async function decodeSignal(raw) {
+  const text = String(raw || '').trim();
+  if (!text) throw new Error('连接码为空');
+  if (text.startsWith('{')) return JSON.parse(text);
+  if (text.startsWith('U1.')) {
+    const bytes = b64UrlToBytes(text.slice(3));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    const json = await new Response(stream).text();
+    return JSON.parse(json);
+  }
+  if (text.startsWith('U0.')) {
+    const bytes = b64UrlToBytes(text.slice(3));
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
+  return JSON.parse(text);
+}
+
 /**
  * 局域网 WebRTC DataChannel 对战
  * Host 权威模拟；Guest 上报输入并接收状态快照
@@ -61,22 +107,24 @@ export class LanNetwork {
       levelId: this.levelId,
       sdp: this.pc.localDescription
     };
-    this.setStatus('已生成连接码，发给好友');
-    return JSON.stringify(payload);
+    this.setStatus('邀请码已就绪，发给好友');
+    return encodeSignal(payload);
   }
 
-  async acceptGuestAnswer(answerJson) {
+  async acceptGuestAnswer(answerRaw) {
     if (!this.pc) throw new Error('请先创建房间');
-    const data = typeof answerJson === 'string' ? JSON.parse(answerJson) : answerJson;
+    const data = await decodeSignal(answerRaw);
+    if (data.role && data.role !== 'answer') throw new Error('这不是回执码，请粘贴好友发回的回执');
     const sdp = data.sdp || data;
     await this.pc.setRemoteDescription(sdp);
-    this.setStatus('已接受 Answer，等待通道打开…');
+    this.setStatus('正在连接…');
   }
 
-  async createGuestAnswer(offerJson) {
+  async createGuestAnswer(offerRaw) {
     this.cleanup();
     this.isHost = false;
-    const data = typeof offerJson === 'string' ? JSON.parse(offerJson) : offerJson;
+    const data = await decodeSignal(offerRaw);
+    if (data.role && data.role !== 'offer') throw new Error('这不是邀请码，请粘贴房主发来的邀请码');
     this.levelId = data.levelId || 'plaza';
     const sdp = data.sdp || data;
 
@@ -96,8 +144,8 @@ export class LanNetwork {
       role: 'answer',
       sdp: this.pc.localDescription
     };
-    this.setStatus('已生成 Answer，发回给房主');
-    return JSON.stringify(payload);
+    this.setStatus('回执码已就绪，发回给房主');
+    return encodeSignal(payload);
   }
 
   _waitIce() {
@@ -116,7 +164,7 @@ export class LanNetwork {
 
   _bindChannel(channel) {
     channel.onopen = () => {
-      this.setStatus(this.isHost ? '客户端已连接 · 游戏开始' : '已连接到主机 · 游戏开始');
+      this.setStatus(this.isHost ? '好友已连上 · 开战！' : '已连上房主 · 开战！');
       this.onConnected(this.isHost, this.levelId);
       if (this.isHost) {
         this.send({ type: 'hello', levelId: this.levelId, playerCount: 2 });
@@ -249,7 +297,6 @@ export class LanNetwork {
       const game = this.getGame();
       if (!game || !this.channel || this.channel.readyState !== 'open') return;
       if (game.state === 'playing' && game.input) {
-        // Guest 统一用 WASD + 空格，映射到主机 P2
         const input = game.input.getVector(0);
         this.send({ type: 'input', vx: input.vx, vy: input.vy, punch: input.punch });
         game.input.update();
@@ -282,6 +329,8 @@ export async function copyText(text) {
   } catch (_) {
     const ta = document.createElement('textarea');
     ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
     document.body.appendChild(ta);
     ta.select();
     document.execCommand('copy');
