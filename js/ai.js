@@ -1,4 +1,4 @@
-import { AI_SPEED, PUNCH_RANGE, WORLD_W, WORLD_H } from './config.js';
+import { AI_SPEED, PLAYER_SPEED, PUNCH_RANGE, WORLD_W, WORLD_H } from './config.js';
 
 export class AIController {
   constructor(entity, options = {}) {
@@ -47,8 +47,9 @@ export class AIController {
       e.vx *= 0.8;
       e.vy *= 0.8;
     } else {
-      e.vx += (cmd.vx * AI_SPEED - e.vx) * 0.12;
-      e.vy += (cmd.vy * AI_SPEED - e.vy) * 0.12;
+      // 跟指令移动时与玩家满速一致
+      e.vx += (cmd.vx * PLAYER_SPEED - e.vx) * 0.2;
+      e.vy += (cmd.vy * PLAYER_SPEED - e.vy) * 0.2;
     }
     if (Math.abs(e.vx) > 0.15) e.facing = e.vx >= 0 ? 1 : -1;
     if (cmd.punch && this.punchTimer <= 0) {

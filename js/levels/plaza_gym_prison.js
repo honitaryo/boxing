@@ -12,13 +12,13 @@ export class PlazaLevel extends Level {
   }
 }
 
-/** 健身房 — 跟随教练指令，违反则暴露 */
+/** 健身房 — 跟随教练指令；自由活动后连发多条指令组合 */
 export class GymLevel extends Level {
   constructor() {
     super();
     this.id = 'gym';
     this.name = '健身房';
-    this.description = '跟随教练指令行动；违反指令会被暴露';
+    this.description = '跟随教练指令行动；自由活动后会连发多条指令';
     this.aiMode = 'follow';
     this.mapConfig = { trees: 4, rocks: 2, flowers: 8 };
     this.floorPalette = ['#3a3a48', '#444456', '#505068', '#5a5a72', '#64647c'];
@@ -30,14 +30,16 @@ export class GymLevel extends Level {
       { id: 'stop', label: '停下!', vx: 0, vy: 0, stop: true, punch: false },
       { id: 'punch', label: '出拳!', vx: 0, vy: 0, stop: true, punch: true }
     ];
-    this.cmdIndex = 0;
     this.cmdTimer = 0;
-    this.cmdHold = 150;
+    this.cmdHold = 100;
+    this.idleHold = 420; // 自由活动约 7s，再加随机延长
+    this.phase = 'idle'; // idle | cmd
     this.current = null;
+    this.combo = [];       // 当前指令组合
+    this.comboIndex = 0;   // 组合内进度
   }
 
   buildMap(map) {
-    // 简易哑铃架标记
     for (let i = 0; i < 6; i++) {
       map.props.push({
         x: 200 + i * 220, y: 180, r: 20, solid: true, kind: 'rack', color: '#888'
@@ -49,10 +51,20 @@ export class GymLevel extends Level {
   }
 
   onRoundStart(game) {
-    this.cmdIndex = 0;
-    this.cmdTimer = 90;
-    this.current = this.commands[0];
-    this.applyCommand(game);
+    this.phase = 'idle';
+    this.current = null;
+    this.combo = [];
+    this.comboIndex = 0;
+    this.cmdTimer = 150 + Math.random() * 90;
+    this.clearCommand(game);
+  }
+
+  clearCommand(game) {
+    this.current = null;
+    for (const ai of game.aiControllers) {
+      ai.mode = 'normal';
+      ai.setCommand(null);
+    }
   }
 
   applyCommand(game) {
@@ -63,54 +75,70 @@ export class GymLevel extends Level {
     }
   }
 
+  /** 生成 2~4 条指令的组合 */
+  buildCombo() {
+    const n = 2 + Math.floor(Math.random() * 3);
+    const combo = [];
+    let lastId = null;
+    for (let i = 0; i < n; i++) {
+      let cmd;
+      do {
+        cmd = this.commands[Math.floor(Math.random() * this.commands.length)];
+      } while (cmd.id === lastId && this.commands.length > 1);
+      combo.push(cmd);
+      lastId = cmd.id;
+    }
+    return combo;
+  }
+
+  startNextCommand(game) {
+    this.current = this.combo[this.comboIndex];
+    this.cmdTimer = this.cmdHold + Math.random() * 35;
+    this.applyCommand(game);
+  }
+
   update(game) {
     this.cmdTimer--;
     if (this.cmdTimer <= 0) {
-      this.cmdIndex = (this.cmdIndex + 1) % this.commands.length;
-      this.current = this.commands[this.cmdIndex];
-      this.cmdTimer = this.cmdHold + Math.random() * 40;
-      this.applyCommand(game);
-    }
-
-    // 检测玩家是否违反指令
-    const cmd = this.current;
-    if (!cmd) return null;
-    for (const p of game.players) {
-      if (p.state === 'ko' || p.state === 'stun') continue;
-      const speed = Math.hypot(p.vx, p.vy);
-      let violate = false;
-      if (cmd.stop || cmd.punch) {
-        if (speed > 0.6 && !cmd.punch) violate = true;
+      if (this.phase === 'idle') {
+        // 自由活动结束 → 开始一组多指令组合
+        this.phase = 'cmd';
+        this.combo = this.buildCombo();
+        this.comboIndex = 0;
+        this.startNextCommand(game);
       } else {
-        const wantX = cmd.vx, wantY = cmd.vy;
-        const moveX = Math.abs(p.vx) > 0.4 ? Math.sign(p.vx) : 0;
-        const moveY = Math.abs(p.vy) > 0.4 ? Math.sign(p.vy) : 0;
-        if (speed < 0.35) violate = true;
-        else if (wantX !== 0 && moveX !== wantX) violate = true;
-        else if (wantY !== 0 && moveY !== wantY) violate = true;
-      }
-      if (cmd.punch) {
-        // 出拳指令：站着且本阶段出过拳不算违规；持续移动算违规
-        if (speed > 1.2) violate = true;
-      }
-      if (violate && Math.random() < 0.04) {
-        p.expose(100);
-        p.penalty += 1;
+        // 当前指令结束
+        this.comboIndex++;
+        if (this.comboIndex < this.combo.length) {
+          this.startNextCommand(game);
+        } else {
+          // 整组组合结束 → 自由活动
+          this.phase = 'idle';
+          this.combo = [];
+          this.comboIndex = 0;
+          this.cmdTimer = this.idleHold + Math.random() * 180;
+          this.clearCommand(game);
+        }
       }
     }
+    // 玩家不跟指令也不红圈暴露（靠伪装混入即可）
     return null;
   }
 
-  getHint(game) {
-    const label = this.current?.label || '...';
-    return `教练：${label}  ·  违反指令会暴露`;
+  getHint() {
+    if (!this.current) return '自由活动中 · 等待教练连发指令';
+    const step = `${this.comboIndex + 1}/${this.combo.length}`;
+    return `教练组合 ${step}：${this.current.label}`;
   }
 
   renderOverlay(ctx) {
-    const label = this.current?.label || '';
+    let label = '自由活动';
+    if (this.current && this.combo.length) {
+      label = `${this.current.label}  ${this.comboIndex + 1}/${this.combo.length}`;
+    }
     ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.fillRect(360, 48, 240, 36);
-    ctx.fillStyle = '#ffe66d';
+    ctx.fillRect(320, 48, 320, 36);
+    ctx.fillStyle = this.current ? '#ffe66d' : '#99aabb';
     ctx.font = 'bold 18px sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(label, 480, 72);
