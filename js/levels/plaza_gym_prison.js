@@ -1,5 +1,5 @@
 import { Level } from './Level.js';
-import { WORLD_W, WORLD_H } from '../config.js';
+import { WORLD_W, WORLD_H, CANVAS_W, CANVAS_H } from '../config.js';
 
 /** 草地广场 — 经典混入击倒 */
 export class PlazaLevel extends Level {
@@ -179,12 +179,15 @@ export class PrisonLevel extends Level {
       }
     }
 
-    // 踩按钮
+    // 踩按钮（玩家与 NPC 均可触发全域关灯）
     for (const b of this.buttons) {
       let pressed = false;
-      for (const p of game.players) {
-        if (p.state === 'ko') continue;
-        if (Math.hypot(p.x - b.x, p.y - b.y) < b.r + 12) pressed = true;
+      for (const e of game.entities) {
+        if (e.state === 'ko') continue;
+        if (Math.hypot(e.x - b.x, e.y - b.y) < b.r + 12) {
+          pressed = true;
+          break;
+        }
       }
       b.on = pressed;
       if (pressed) this.lightsOffTimer = Math.max(this.lightsOffTimer, 120);
@@ -195,29 +198,28 @@ export class PrisonLevel extends Level {
   getHint() {
     return this.lightsOffTimer > 0
       ? `灯光关闭中 (${Math.ceil(this.lightsOffTimer / 60)}s)`
-      : '躲避聚光灯 · 踩按钮关灯';
+      : '躲避聚光灯 · 踩按钮关灯（NPC也可触发）';
   }
 
   renderOverlay(ctx, renderer, game) {
-    const viewX = renderer.camera.x - 480;
-    const viewY = renderer.camera.y - 320;
+    const s = renderer.viewScale;
 
     // 暗环境（不用 destination-out，兼容 alpha:false 画布）
     ctx.fillStyle = this.lightsOffTimer > 0 ? 'rgba(0,0,0,0.15)' : 'rgba(0,0,0,0.55)';
-    ctx.fillRect(0, 0, 960, 640);
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
     if (this.lightsOffTimer <= 0) {
       ctx.globalCompositeOperation = 'lighter';
       for (const L of this.lights) {
-        const sx = L.x - viewX;
-        const sy = L.y - viewY;
-        const g = ctx.createRadialGradient(sx, sy, 8, sx, sy, L.r);
+        const { x: sx, y: sy } = renderer.toScreen(L.x, L.y);
+        const r = L.r * s;
+        const g = ctx.createRadialGradient(sx, sy, 8 * s, sx, sy, r);
         g.addColorStop(0, 'rgba(255,240,180,0.55)');
         g.addColorStop(0.5, 'rgba(255,220,140,0.18)');
         g.addColorStop(1, 'rgba(0,0,0,0)');
         ctx.fillStyle = g;
         ctx.beginPath();
-        ctx.arc(sx, sy, L.r, 0, Math.PI * 2);
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.globalCompositeOperation = 'source-over';
@@ -225,18 +227,18 @@ export class PrisonLevel extends Level {
       ctx.strokeStyle = 'rgba(255,240,180,0.35)';
       ctx.lineWidth = 2;
       for (const L of this.lights) {
+        const { x: sx, y: sy } = renderer.toScreen(L.x, L.y);
         ctx.beginPath();
-        ctx.arc(L.x - viewX, L.y - viewY, L.r, 0, Math.PI * 2);
+        ctx.arc(sx, sy, L.r * s, 0, Math.PI * 2);
         ctx.stroke();
       }
     }
 
     for (const b of this.buttons) {
-      const sx = b.x - viewX;
-      const sy = b.y - viewY;
+      const { x: sx, y: sy } = renderer.toScreen(b.x, b.y);
       ctx.fillStyle = b.on ? '#4ade80' : '#e94560';
       ctx.beginPath();
-      ctx.arc(sx, sy, b.r, 0, Math.PI * 2);
+      ctx.arc(sx, sy, b.r * s, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#fff';
       ctx.font = '10px sans-serif';

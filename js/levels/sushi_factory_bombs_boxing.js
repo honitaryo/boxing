@@ -67,33 +67,32 @@ export class SushiLevel extends Level {
   }
 
   renderOverlay(ctx, renderer) {
-    const viewX = renderer.camera.x - 480;
-    const viewY = renderer.camera.y - 320;
+    const s = renderer.viewScale;
+    const { x: ex, y: ey } = renderer.toScreen(this.exit.x, this.exit.y);
 
     // 出口
     ctx.strokeStyle = '#4ade80';
     ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.arc(this.exit.x - viewX, this.exit.y - viewY, this.exit.r, 0, Math.PI * 2);
+    ctx.arc(ex, ey, this.exit.r * s, 0, Math.PI * 2);
     ctx.stroke();
     ctx.fillStyle = 'rgba(74,222,128,0.15)';
     ctx.fill();
     ctx.fillStyle = '#4ade80';
     ctx.font = '12px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('EXIT', this.exit.x - viewX, this.exit.y - viewY);
+    ctx.fillText('EXIT', ex, ey);
 
     // 寿司
-    for (const s of this.sushis) {
-      if (s.taken) continue;
-      const sx = s.x - viewX;
-      const sy = s.y - viewY;
+    for (const sushi of this.sushis) {
+      if (sushi.taken) continue;
+      const { x: sx, y: sy } = renderer.toScreen(sushi.x, sushi.y);
       ctx.fillStyle = '#fff';
-      ctx.fillRect(sx - 8, sy - 5, 16, 10);
+      ctx.fillRect(sx - 8 * s, sy - 5 * s, 16 * s, 10 * s);
       ctx.fillStyle = '#e94560';
-      ctx.fillRect(sx - 6, sy - 8, 12, 5);
+      ctx.fillRect(sx - 6 * s, sy - 8 * s, 12 * s, 5 * s);
       ctx.fillStyle = '#2d6b2d';
-      ctx.fillRect(sx - 4, sy - 2, 8, 3);
+      ctx.fillRect(sx - 4 * s, sy - 2 * s, 8 * s, 3 * s);
     }
   }
 }
@@ -226,29 +225,27 @@ export class BombsLevel extends Level {
   }
 
   renderOverlay(ctx, renderer) {
-    const viewX = renderer.camera.x - 480;
-    const viewY = renderer.camera.y - 320;
+    const s = renderer.viewScale;
     for (const b of this.bombs) {
-      const sx = b.x - viewX;
-      const sy = b.y - viewY;
+      const { x: sx, y: sy } = renderer.toScreen(b.x, b.y);
       if (b.state === 'fall' || b.state === 'warn') {
         ctx.fillStyle = '#222';
         ctx.beginPath();
-        ctx.arc(sx, sy, 10, 0, Math.PI * 2);
+        ctx.arc(sx, sy, 10 * s, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#e94560';
-        ctx.fillRect(sx - 2, sy - 16, 4, 8);
+        ctx.fillRect(sx - 2 * s, sy - 16 * s, 4 * s, 8 * s);
         if (b.state === 'warn') {
           ctx.strokeStyle = `rgba(233,69,96,${0.4 + (b.timer % 10) * 0.05})`;
           ctx.lineWidth = 2;
           ctx.beginPath();
-          ctx.arc(sx, sy, b.r, 0, Math.PI * 2);
+          ctx.arc(sx, sy, b.r * s, 0, Math.PI * 2);
           ctx.stroke();
         }
       } else if (b.state === 'boom') {
         ctx.fillStyle = `rgba(255,160,40,${b.timer / 20})`;
         ctx.beginPath();
-        ctx.arc(sx, sy, b.r + (20 - b.timer), 0, Math.PI * 2);
+        ctx.arc(sx, sy, (b.r + (20 - b.timer)) * s, 0, Math.PI * 2);
         ctx.fill();
       }
     }

@@ -26,6 +26,8 @@ export class Entity {
     if (this.exposedTimer > 0) this.exposedTimer--;
 
     if (this.state === 'ko') {
+      // NPC 倒地后本回合不再起身行动
+      if (this.type === 'ai') return;
       this.koTimer--;
       if (this.koTimer <= 0) this.respawn();
       return;

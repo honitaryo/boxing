@@ -81,11 +81,17 @@ export class Game {
     }
 
     for (let i = 0; i < this.playerCount; i++) {
-      let x, y;
+      let x, y, tries = 0;
       do {
-        x = 200 + i * 300 + Math.random() * 100;
-        y = 200 + Math.random() * (WORLD_H - 400);
-      } while (this.map.checkCollision(x, y, 15));
+        x = 80 + Math.random() * (WORLD_W - 160);
+        y = 80 + Math.random() * (WORLD_H - 160);
+        tries++;
+      } while (
+        tries < 80 && (
+          this.map.checkCollision(x, y, 15) ||
+          this.players.some(p => Math.hypot(p.x - x, p.y - y) < 180)
+        )
+      );
       const p = new Entity(x, y, 'player');
       p.color = this.input.players[i].color;
       p.playerIdx = i;
@@ -208,8 +214,9 @@ export class Game {
       best.knockout();
       this.renderer.shake = 8;
     } else {
-      attacker.stun();
-      this.renderer.shake = 5;
+      // NPC 被打倒后倒地不起，不僵直攻击者、不闪烁暴露提示
+      best.knockout();
+      this.renderer.shake = 4;
     }
   }
 

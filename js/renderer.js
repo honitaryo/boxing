@@ -1,5 +1,5 @@
 import {
-  CANVAS_W, CANVAS_H, WORLD_W, WORLD_H, TILE, COLORS, CAMERA_SMOOTH
+  CANVAS_W, CANVAS_H, WORLD_W, WORLD_H, TILE, COLORS
 } from './config.js';
 import { hash2, shadeColor, hexToRgb } from './utils.js';
 
@@ -8,12 +8,23 @@ export class HD2DRenderer {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d', { alpha: false });
     this.camera = { x: WORLD_W / 2, y: WORLD_H / 2 };
+    this.viewScale = Math.min(CANVAS_W / WORLD_W, CANVAS_H / WORLD_H);
+    this.viewOffsetX = (CANVAS_W - WORLD_W * this.viewScale) / 2;
+    this.viewOffsetY = (CANVAS_H - WORLD_H * this.viewScale) / 2;
     this.shake = 0;
     this.time = 0;
     this.worldLayer = null;
     this.fxOverlay = null;
     this.shadeCache = {};
     this._sorted = [];
+  }
+
+  /** 世界坐标 → 屏幕坐标（固定全图视角） */
+  toScreen(wx, wy) {
+    return {
+      x: wx * this.viewScale + this.viewOffsetX,
+      y: wy * this.viewScale + this.viewOffsetY
+    };
   }
 
   bake(gameMap, level = null) {
@@ -158,11 +169,13 @@ export class HD2DRenderer {
     this.fxOverlay = c;
   }
 
-  updateCamera(tx, ty) {
-    this.camera.x += (tx - this.camera.x) * CAMERA_SMOOTH;
-    this.camera.y += (ty - this.camera.y) * CAMERA_SMOOTH;
-    this.camera.x = Math.max(CANVAS_W / 2, Math.min(WORLD_W - CANVAS_W / 2, this.camera.x));
-    this.camera.y = Math.max(CANVAS_H / 2, Math.min(WORLD_H - CANVAS_H / 2, this.camera.y));
+  updateCamera() {
+    // 固定全图视角：镜头锁在地图中心，整图等比缩放到画布内
+    this.camera.x = WORLD_W / 2;
+    this.camera.y = WORLD_H / 2;
+    this.viewScale = Math.min(CANVAS_W / WORLD_W, CANVAS_H / WORLD_H);
+    this.viewOffsetX = (CANVAS_W - WORLD_W * this.viewScale) / 2;
+    this.viewOffsetY = (CANVAS_H - WORLD_H * this.viewScale) / 2;
   }
 
   drawPixelCanopy(ctx, cx, cy, radius, color) {
@@ -188,17 +201,66 @@ export class HD2DRenderer {
     return (this.shadeCache[key] = shadeColor(color, percent));
   }
 
-  drawRobot(ctx, x, y, facing, frame, state, color, isPlayer, exposed) {
-    const sx = (x - 10) | 0;
-    const sy = (y - 18) | 0;
+  drawRobot(ctx, x, y, facing, frame, state, _color, _isPlayer, exposed) {
     const f = facing;
 
-    if (exposed) {
+    if (exposed && state !== 'ko') {
       ctx.fillStyle = COLORS.expose;
       ctx.beginPath();
       ctx.arc(x, y - 4, 22, 0, Math.PI * 2);
       ctx.fill();
     }
+
+    const body = COLORS.robotBody;
+    const dark = COLORS.robotDark;
+    const mid = COLORS.robotDark;
+    const hi = '#d0d0d0';
+
+    // 倒地：身体横躺在地上
+    if (state === 'ko') {
+      ctx.fillStyle = COLORS.shadow;
+      ctx.beginPath();
+      ctx.ellipse(x, y + 4, 18, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const dir = f > 0 ? 1 : -1;
+      // 躯干横躺
+      ctx.fillStyle = body;
+      ctx.fillRect((x - 12) | 0, (y - 4) | 0, 22, 10);
+      ctx.fillStyle = mid;
+      ctx.fillRect((x - 10) | 0, (y - 2) | 0, 16, 6);
+      // 头
+      const hx = (x + dir * 12 - 5) | 0;
+      const hy = (y - 6) | 0;
+      ctx.fillStyle = body;
+      ctx.fillRect(hx, hy, 12, 10);
+      ctx.fillStyle = hi;
+      ctx.fillRect(hx + 2, hy + 2, 8, 6);
+      // 熄灭的眼睛（X）
+      ctx.fillStyle = COLORS.robotEyeDead;
+      ctx.fillRect(hx + 3, hy + 3, 2, 2);
+      ctx.fillRect(hx + 7, hy + 3, 2, 2);
+      ctx.fillStyle = '#555';
+      ctx.fillRect(hx + 3, hy + 3, 1, 1);
+      ctx.fillRect(hx + 4, hy + 4, 1, 1);
+      ctx.fillRect(hx + 7, hy + 3, 1, 1);
+      ctx.fillRect(hx + 8, hy + 4, 1, 1);
+      // 天线耷拉
+      ctx.fillStyle = '#888';
+      ctx.fillRect(hx + 5, hy - 3, 2, 3);
+      ctx.fillStyle = '#aa3333';
+      ctx.fillRect(hx + 4 + dir, hy - 4, 3, 2);
+      // 四肢摊开
+      ctx.fillStyle = dark;
+      ctx.fillRect((x - 16) | 0, (y - 2) | 0, 5, 4);
+      ctx.fillRect((x + 10) | 0, (y) | 0, 5, 4);
+      ctx.fillRect((x - 6) | 0, (y + 4) | 0, 4, 5);
+      ctx.fillRect((x + 2) | 0, (y + 5) | 0, 4, 5);
+      return;
+    }
+
+    const sx = (x - 10) | 0;
+    const sy = (y - 18) | 0;
 
     ctx.fillStyle = COLORS.shadow;
     ctx.beginPath();
@@ -207,10 +269,6 @@ export class HD2DRenderer {
 
     const bounce = state === 'walk' ? Math.sin(frame * Math.PI / 2) * 2 : 0;
     const by = sy - bounce;
-    const body = isPlayer ? color : COLORS.robotBody;
-    const dark = isPlayer ? this.getShade(color, -20) : COLORS.robotDark;
-    const mid = isPlayer ? this.getShade(color, 20) : COLORS.robotDark;
-    const hi = isPlayer ? this.getShade(color, 30) : '#d0d0d0';
 
     ctx.fillStyle = body;
     ctx.fillRect(sx + 2, by + 8, 16, 12);
@@ -221,7 +279,7 @@ export class HD2DRenderer {
     ctx.fillStyle = hi;
     ctx.fillRect(sx + 6, by + 2, 8, 6);
 
-    const eyeColor = state === 'ko' ? COLORS.robotEyeDead : (isPlayer ? '#ffffff' : COLORS.robotEye);
+    const eyeColor = COLORS.robotEye;
     const eyeX = f > 0 ? 2 : 0;
     ctx.fillStyle = eyeColor;
     ctx.fillRect(sx + 6 + eyeX, by + 4, 3, 3);
@@ -252,44 +310,37 @@ export class HD2DRenderer {
       ctx.arc(x, y - 10, 18, 0, Math.PI * 2);
       ctx.fill();
     }
-    if (state === 'ko') {
-      ctx.fillStyle = 'rgba(255,0,0,0.3)';
-      ctx.beginPath();
-      ctx.arc(x, y, 20, 0, Math.PI * 2);
-      ctx.fill();
-    }
   }
 
   render(gameMap, entities, players, level, game) {
     this.time++;
     const ctx = this.ctx;
-
-    let tx = 0, ty = 0, count = 0;
-    for (const p of players) {
-      if (p.state !== 'ko') { tx += p.x; ty += p.y; count++; }
-    }
-    if (count > 0) { tx /= count; ty /= count; }
-    else { tx = WORLD_W / 2; ty = WORLD_H / 2; }
-    this.updateCamera(tx, ty);
+    this.updateCamera();
 
     const shakeX = this.shake > 0 ? (Math.random() - 0.5) * this.shake : 0;
     const shakeY = this.shake > 0 ? (Math.random() - 0.5) * this.shake : 0;
-    const viewX = this.camera.x - CANVAS_W / 2 + shakeX;
-    const viewY = this.camera.y - CANVAS_H / 2 + shakeY;
+    const scale = this.viewScale;
+    const ox = this.viewOffsetX + shakeX;
+    const oy = this.viewOffsetY + shakeY;
+
+    ctx.fillStyle = '#0a0a0a';
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.scale(scale, scale);
 
     if (this.worldLayer) {
-      ctx.drawImage(this.worldLayer, viewX, viewY, CANVAS_W, CANVAS_H, 0, 0, CANVAS_W, CANVAS_H);
+      ctx.drawImage(this.worldLayer, 0, 0);
     } else {
       ctx.fillStyle = COLORS.grass2;
-      ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+      ctx.fillRect(0, 0, WORLD_W, WORLD_H);
     }
 
     ctx.fillStyle = 'rgba(0,0,0,0.22)';
     for (const t of gameMap.trees) {
-      const sx = t.x - viewX, sy = t.y - viewY;
-      if (sx < -100 || sx > CANVAS_W + 100 || sy < -100 || sy > CANVAS_H + 100) continue;
       ctx.beginPath();
-      ctx.ellipse(sx, sy + 8, t.r * 0.8, t.r * 0.28, 0, 0, Math.PI * 2);
+      ctx.ellipse(t.x, t.y + 8, t.r * 0.8, t.r * 0.28, 0, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -300,31 +351,27 @@ export class HD2DRenderer {
 
     for (let i = 0; i < all.length; i++) {
       const e = all[i];
-      const sx = e.x - viewX, sy = e.y - viewY;
-      if (sx < -50 || sx > CANVAS_W + 50 || sy < -50 || sy > CANVAS_H + 50) continue;
-      this.drawRobot(ctx, sx, sy, e.facing, e.animFrame, e.state,
+      this.drawRobot(ctx, e.x, e.y, e.facing, e.animFrame, e.state,
         e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed);
     }
 
     for (const t of gameMap.trees) {
       if (!t.sprite) continue;
-      const sx = t.x - viewX, sy = t.y - viewY;
-      if (sx < -120 || sx > CANVAS_W + 120 || sy < -180 || sy > CANVAS_H + 80) continue;
-      ctx.drawImage(t.sprite, sx - t.anchorX, sy - t.anchorY);
+      ctx.drawImage(t.sprite, t.x - t.anchorX, t.y - t.anchorY);
     }
 
     for (const r of gameMap.rocks) {
-      const sx = r.x - viewX, sy = r.y - viewY;
-      if (sx < -50 || sx > CANVAS_W + 50 || sy < -50 || sy > CANVAS_H + 50) continue;
       ctx.fillStyle = COLORS.rock;
       ctx.beginPath();
-      ctx.arc(sx, sy, r.r, 0, Math.PI * 2);
+      ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = COLORS.rockLight;
       ctx.beginPath();
-      ctx.arc(sx - r.r * 0.2, sy - r.r * 0.2, r.r * 0.6, 0, Math.PI * 2);
+      ctx.arc(r.x - r.r * 0.2, r.y - r.r * 0.2, r.r * 0.6, 0, Math.PI * 2);
       ctx.fill();
     }
+
+    ctx.restore();
 
     if (level?.renderOverlay) level.renderOverlay(ctx, this, game);
     if (this.fxOverlay) ctx.drawImage(this.fxOverlay, 0, 0);
