@@ -1,0 +1,49 @@
+const DEBUG = false;
+
+/** 设计参考分辨率（UI 比例基准） */
+const CANVAS_W = 960;
+const CANVAS_H = 640;
+/** 已不使用：地图按手机宽高分别缩放铺满 */
+const MOBILE_VIEW_BOOST = 1;
+/** 机器人 / 树木等相对地图的视觉放大倍率 */
+const MOBILE_ENTITY_SCALE = 1.35;
+const WORLD_W = 1600;
+const WORLD_H = 1200;
+const TILE = 8;
+const AI_COUNT = 28;
+const PLAYER_SPEED = 2.2;
+const AI_SPEED = 0.9;
+const PUNCH_RANGE = 45;
+const PUNCH_COOLDOWN = 40;
+const STUN_DURATION = 90;
+const CAMERA_SMOOTH = 0.08;
+const MAX_ROUNDS = 5;
+
+const COLORS = {
+  grass1: '#243a18', grass2: '#2f4b20', grass3: '#3a5a28',
+  grass4: '#466833', grass5: '#52753c', grassBlade: '#6a8f4a',
+  dirt: '#5c4a32', dirtLight: '#6b5a40',
+  treeTrunk: '#3d2818', treeTrunkLight: '#6a4a30', treeBark: '#2a1a10',
+  treeLeaf1: '#163a14', treeLeaf2: '#1f5220', treeLeaf3: '#2d6b2d',
+  treeLeaf4: '#3d8b3d', treeLeafHi: '#7cbc5a', treeLeafGlow: 'rgba(120,200,90,0.18)',
+  rock: '#6b6b6b', rockLight: '#8a8a8a',
+  robotBody: '#b8b8b8', robotDark: '#7a7a7a', robotEye: '#ff4444',
+  robotEyeDead: '#444444',
+  p1: '#ff6b6b', p2: '#4ecdc4', p3: '#ffe66d', p4: '#a78bfa',
+  shadow: 'rgba(0,0,0,0.35)',
+  expose: 'rgba(255,80,80,0.55)'
+};
+
+const PLAYER_BINDS = [
+  { up: 'KeyW', down: 'KeyS', left: 'KeyA', right: 'KeyD', punch: 'Space', name: 'P1', color: COLORS.p1 },
+  { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', punch: 'Enter', name: 'P2', color: COLORS.p2 },
+  { up: 'KeyI', down: 'KeyK', left: 'KeyJ', right: 'KeyL', punch: 'KeyO', name: 'P3', color: COLORS.p3 },
+  { up: 'KeyT', down: 'KeyG', left: 'KeyF', right: 'KeyH', punch: 'KeyY', name: 'P4', color: COLORS.p4 }
+];
+
+
+module.exports = {
+  DEBUG, CANVAS_W, CANVAS_H, MOBILE_VIEW_BOOST, MOBILE_ENTITY_SCALE,
+  WORLD_W, WORLD_H, TILE, AI_COUNT, PLAYER_SPEED, AI_SPEED, PUNCH_RANGE,
+  PUNCH_COOLDOWN, STUN_DURATION, CAMERA_SMOOTH, MAX_ROUNDS, COLORS, PLAYER_BINDS
+};
