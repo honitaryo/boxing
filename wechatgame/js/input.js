@@ -117,7 +117,8 @@ class InputManager {
 
   update() {}
 
-  getVector(pidx) {
+  /** 只读摇杆，不消耗出拳边沿（供 Guest 本地预测） */
+  peekVector(pidx) {
     if (pidx !== 0) return { vx: 0, vy: 0, punch: false };
     const ui = this.touchUI;
     const max = ui.stickR - 8;
@@ -126,9 +127,23 @@ class InputManager {
     const len = Math.hypot(vx, vy);
     if (len > 1) { vx /= len; vy /= len; }
     if (len < 0.15) { vx = 0; vy = 0; }
+    return { vx, vy, punch: this.punchHeld };
+  }
+
+  /** 联网上报：读取摇杆并消耗出拳边沿 */
+  getNetworkInput() {
+    const v = this.peekVector(0);
     const punch = this._punchEdge;
     this._punchEdge = false;
-    return { vx, vy, punch };
+    return { vx: v.vx, vy: v.vy, punch };
+  }
+
+  getVector(pidx) {
+    if (pidx !== 0) return { vx: 0, vy: 0, punch: false };
+    const v = this.peekVector(0);
+    const punch = this._punchEdge;
+    this._punchEdge = false;
+    return { vx: v.vx, vy: v.vy, punch };
   }
 
   drawControls(ctx) {

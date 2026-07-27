@@ -47,8 +47,9 @@
     "disableSWC": true
   },
   "compileType": "game",
-  "libVersion": "3.5.5",
-  "appid": "wxe5e3d75bacbd8b1c",
+  "cloudfunctionRoot": "cloudfunctions/",
+  "libVersion": "3.17.0",
+  "appid": "wxf79d8123362305ba",
   "projectname": "unspottable-wechatgame",
   "condition": {},
   "editorSetting": {
