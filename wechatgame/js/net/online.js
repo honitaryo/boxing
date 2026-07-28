@@ -20,14 +20,14 @@ const FRAME_INTERVAL = 33;
 const LOCAL_FRAME_MS = 1000 / 60;
 /** 联机每逻辑帧相对单人一帧的时间倍率（≈1.98） */
 const LOCKSTEP_DT = FRAME_INTERVAL / LOCAL_FRAME_MS;
-/** 抖动缓冲：1 帧≈33ms，更接近单机跟手（过低会更容易抖） */
-const FRAME_JITTER = 1;
-/** 非重连时单次 rAF 最多推进逻辑帧；稳态保持 1，仅严重积压时追 1 帧 */
-const MAX_FRAMES_PER_TICK = 2;
+/** 抖动缓冲：2 帧≈66ms，吸收常见移动网络抖动 */
+const FRAME_JITTER = 2;
+/** 非重连时单次 rAF 最多推进逻辑帧；稳态 1，积压时追 2 */
+const MAX_FRAMES_PER_TICK = 3;
 /** 重连补帧时单次上限 */
 const MAX_RECONNECT_FRAMES_PER_TICK = 12;
 /** 超过该缓冲才允许额外追帧，避免轻微抖动就双步跳动 */
-const CATCHUP_THRESHOLD = 8;
+const CATCHUP_THRESHOLD = 3;
 
 /** 房间状态（getRoomInfo / getLastRoomInfo） */
 const ROOM_STATE = {
@@ -154,6 +154,7 @@ class OnlineNetwork {
     this.currFrameIndex = 0;
     this.svrFrameIndex = 0;
     this.startTime = 0;
+    this._lastFrameAt = 0;
     this.hasSetStart = false;
 
     // 断线重连 / 补帧（官方：reconnect 回调 maxFrameId + onSyncFrame 补帧）
@@ -298,6 +299,7 @@ class OnlineNetwork {
     // 对齐 demo：按已追到的帧号校正本地墙钟，避免补帧后节奏错乱
     const fid = Math.max(this.currFrameIndex, this.reconnectMaxFrameId, this.svrFrameIndex);
     this.startTime = Date.now() - this.frameInterval * Math.max(1, fid);
+    this._lastFrameAt = Date.now();
     this.hasSetStart = true;
     this.frameStart = true;
     this.setStatus('补帧完成');
@@ -504,8 +506,22 @@ class OnlineNetwork {
     this.currFrameIndex = 0;
     this.svrFrameIndex = 0;
     this.startTime = 0;
+    this._lastFrameAt = 0;
     this.hasSetStart = false;
     this._lastQueuedFrameId = -1;
+  }
+
+  /**
+   * 新回合开始时调用：丢弃残留帧、对齐帧号、重置时钟。
+   * 回合同步切换期间服务端帧会持续积压，必须清理后再消费新帧，
+   * 否则积压帧会在首帧集中消费，造成 NPC/玩家"暴冲"数帧。
+   */
+  drainAndReset() {
+    this.frames = [];
+    this.currFrameIndex = this.svrFrameIndex;
+    this._lastFrameAt = 0;
+    this.frameStart = false;
+    this.hasSetStart = false;
   }
 
   _onGameStart() {
@@ -594,7 +610,7 @@ class OnlineNetwork {
     this.frames.push({ frameId, inputs });
     this._lastQueuedFrameId = frameId;
 
-    if (this.frames.length > this.frameJitLength) {
+    if (this.frames.length >= this.frameJitLength) {
       this.frameStart = true;
     }
     if (!this.hasSetStart) {
@@ -608,8 +624,8 @@ class OnlineNetwork {
   }
 
   /**
-   * 稳态每拍最多 1 帧；仅积压较大时再追 1 帧。
-   * 禁止一次清空队列（会造成本地「顿一下」）。
+   * 每拍按帧间隔推进 1 帧；积压时最多追至 MAX_FRAMES_PER_TICK 帧。
+   * 使用相对时间（距上次消费）而非绝对 wall-clock，避免系统时钟跳变影响。
    */
   pollLogicFrames() {
     if (!this._gameStarted) return [];
@@ -627,19 +643,31 @@ class OnlineNetwork {
       return out;
     }
 
-    const nowTick = Date.now() - this.startTime;
-    const preTick = this.currFrameIndex * this.frameInterval;
+    const now = Date.now();
+    if (!this._lastFrameAt) this._lastFrameAt = this.startTime || now;
+    const elapsed = now - this._lastFrameAt;
 
-    // 按 wall-clock 对齐 gameTick：到点且有帧才推进 1 帧
-    if (nowTick - preTick >= this.frameInterval && this.frames.length > 0) {
+    // 基础：时间到且有帧 → 消费 1 帧
+    if (elapsed >= this.frameInterval && this.frames.length > 0) {
+      out.push(this.frames.shift());
+      this.currFrameIndex++;
+      this._lastFrameAt = now - (elapsed % this.frameInterval);
+    }
+
+    // 积压时额外追帧：队列 > CATCHUP_THRESHOLD 时最多追至 MAX_FRAMES_PER_TICK
+    while (
+      out.length < MAX_FRAMES_PER_TICK &&
+      this.frames.length > CATCHUP_THRESHOLD
+    ) {
       out.push(this.frames.shift());
       this.currFrameIndex++;
     }
 
-    // 严重积压才额外追 1 帧（保持视觉匀速）
+    // 中度积压：队列有富余帧且时间过半，追 1 帧防积压扩大
     if (
       out.length < MAX_FRAMES_PER_TICK &&
-      this.frames.length > CATCHUP_THRESHOLD
+      this.frames.length > 1 &&
+      elapsed >= this.frameInterval * 0.75
     ) {
       out.push(this.frames.shift());
       this.currFrameIndex++;
@@ -648,15 +676,16 @@ class OnlineNetwork {
     return out;
   }
 
-  /** 仅对局开始后 uploadFrame；按 gameTick 节流，出拳边沿优先上报 */
+  /** 仅对局开始后 uploadFrame；按 gameTick 节流，出拳边沿优先上报。
+   *  返回 true 表示实际上传已发生（调用方可据此提交输入消费）。 */
   uploadLocalInput(input) {
-    if (!this._gameStarted || !this.server || this.clientId == null) return;
+    if (!this._gameStarted || !this.server || this.clientId == null) return false;
     const now = Date.now();
     const vx = (input && input.vx) || 0;
     const vy = (input && input.vy) || 0;
     const punch = !!(input && input.punch);
     const punchEdge = punch && !this._lastPunchSent;
-    if (!punchEdge && now - this._lastUploadAt < this.frameInterval) return;
+    if (!punchEdge && now - this._lastUploadAt < this.frameInterval) return false;
 
     this._lastPunchSent = punch;
     this._lastUploadAt = now;
@@ -673,7 +702,9 @@ class OnlineNetwork {
       this.server.uploadFrame({ actionList: [action] });
     } catch (e) {
       console.warn('[lockstep] uploadFrame', e);
+      return false;
     }
+    return true;
   }
 
   async createRoom(levelId, displayName) {

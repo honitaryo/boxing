@@ -102,7 +102,35 @@ class GymLevel extends Level {
     this.current = null;
     this.combo = [];
     this.comboIndex = 0;
-    this.cmdTimer = 150 + Math.random() * 90;
+    this.comboCursor = 0;
+    this.preCombos = [];
+    this.preIdleDurations = [];
+    this.preCmdDurations = [];
+
+    const TOTAL_SEQUENCES = 10;
+    for (let s = 0; s < TOTAL_SEQUENCES; s++) {
+      const n = 2 + Math.floor(Math.random() * 3);
+      const combo = [];
+      let lastIdx = -1;
+      for (let i = 0; i < n; i++) {
+        let idx = Math.floor(Math.random() * this.commands.length);
+        if (idx === lastIdx) {
+          idx = (idx + 1 + Math.floor(Math.random() * (this.commands.length - 1))) % this.commands.length;
+        }
+        combo.push(this.commands[idx]);
+        lastIdx = idx;
+      }
+      this.preCombos.push(combo);
+      this.preCmdDurations = this.preCmdDurations || [];
+      for (let i = 0; i < n; i++) {
+        this.preCmdDurations.push(this.cmdHold + Math.floor(Math.random() * 36));
+      }
+      this.preIdleDurations.push(this.idleHold + Math.floor(Math.random() * 181));
+    }
+
+    this.cmdTimer = this.preIdleDurations[0];
+    this._idleIdx = 0;
+    this._cmdDurCursor = 0;
     this.clearCommand(game);
   }
 
@@ -122,25 +150,10 @@ class GymLevel extends Level {
     }
   }
 
-  /** 生成 2~4 条指令的组合 */
-  buildCombo() {
-    const n = 2 + Math.floor(Math.random() * 3);
-    const combo = [];
-    let lastId = null;
-    for (let i = 0; i < n; i++) {
-      let cmd;
-      do {
-        cmd = this.commands[Math.floor(Math.random() * this.commands.length)];
-      } while (cmd.id === lastId && this.commands.length > 1);
-      combo.push(cmd);
-      lastId = cmd.id;
-    }
-    return combo;
-  }
-
   startNextCommand(game) {
     this.current = this.combo[this.comboIndex];
-    this.cmdTimer = this.cmdHold + Math.random() * 35;
+    const dur = this.preCmdDurations[this._cmdDurCursor++] || this.cmdHold;
+    this.cmdTimer = dur;
     this.applyCommand(game);
   }
 
@@ -148,27 +161,26 @@ class GymLevel extends Level {
     this.cmdTimer--;
     if (this.cmdTimer <= 0) {
       if (this.phase === 'idle') {
-        // 自由活动结束 → 开始一组多指令组合
         this.phase = 'cmd';
-        this.combo = this.buildCombo();
+        this.combo = this.preCombos[this.comboCursor % this.preCombos.length];
+        this.comboCursor++;
         this.comboIndex = 0;
         this.startNextCommand(game);
       } else {
-        // 当前指令结束
         this.comboIndex++;
         if (this.comboIndex < this.combo.length) {
           this.startNextCommand(game);
         } else {
-          // 整组组合结束 → 自由活动
           this.phase = 'idle';
           this.combo = [];
           this.comboIndex = 0;
-          this.cmdTimer = this.idleHold + Math.random() * 180;
+          this._idleIdx++;
+          const idle = this.preIdleDurations[this._idleIdx % this.preIdleDurations.length];
+          this.cmdTimer = idle;
           this.clearCommand(game);
         }
       }
     }
-    // 玩家不跟指令也不红圈暴露（靠伪装混入即可）
     return null;
   }
 

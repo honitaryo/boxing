@@ -140,19 +140,27 @@ class InputManager {
     return true;
   }
 
-  /** 联网上报：摇杆 + 短时出拳标记（配合约 50ms 上传节流） */
+  /** 联网上报：仅读取当前输入，不消费边沿/保持状态 */
   getNetworkInput() {
     const v = this.peekVector(0);
     let punch = false;
+    if (this._punchSendHold > 0) {
+      punch = true;
+    } else if (this._punchEdge) {
+      punch = true;
+    }
+    return { vx: v.vx, vy: v.vy, punch };
+  }
+
+  /** 当且仅当上传实际发生时，才消费出拳边沿/保持计数 */
+  commitNetworkInput() {
     if (this._punchEdge) {
       this._punchEdge = false;
       this._punchSendHold = 3;
     }
     if (this._punchSendHold > 0) {
-      punch = true;
       this._punchSendHold--;
     }
-    return { vx: v.vx, vy: v.vy, punch };
   }
 
   getVector(pidx) {

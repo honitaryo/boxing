@@ -229,7 +229,7 @@ class UI {
     }
     if (this.screen === 'playing' || this.screen === 'ended' || this.screen === 'final') {
       const s = this.s;
-      if (lx >= 16 * s && lx <= 90 * s && ly >= 12 * s && ly <= 44 * s) {
+      if (lx >= 16 * s && lx <= 112 * s && ly >= 12 * s && ly <= 52 * s) {
         return { id: 'menu' };
       }
     }
@@ -442,13 +442,13 @@ class UI {
     }
 
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    this._roundRect(ctx, 16 * s, 12 * s, 74 * s, 32 * s, 6 * s);
+    this._roundRect(ctx, 16 * s, 12 * s, 96 * s, 40 * s, 8 * s);
     ctx.fill();
     ctx.fillStyle = '#fff';
-    ctx.font = `${Math.round(12 * s)}px sans-serif`;
+    ctx.font = `${Math.round(14 * s)}px sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    this._text(ctx, '菜单', 53 * s, 28 * s);
+    this._text(ctx, '退出', 64 * s, 32 * s);
 
     if (this.banner) {
       ctx.fillStyle = 'rgba(0,0,0,0.65)';

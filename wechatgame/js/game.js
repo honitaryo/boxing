@@ -184,7 +184,11 @@ class Game {
         else if (hit.id === 'share') this._shareRoomCode();
         else if (hit.id === 'leave') this._leaveOnline();
       } else if (hit.id === 'menu') {
-        this.returnToMenu();
+        if (this.state === 'final') {
+          this.returnToMenu();
+        } else {
+          this.showToast('当前游戏中不可退出');
+        }
       }
     });
   }
@@ -674,6 +678,10 @@ class Game {
         this._buildWorld(nextSeed);
         this.state = 'playing';
         this.ui.setPlaying();
+        this._logicAt = 0;
+        if (this.network) {
+          this.network.drainAndReset();
+        }
       } else {
         this.level = createLevel(this.levelId);
         this.map = new GameMap(this.level);
@@ -755,11 +763,10 @@ class Game {
 
   /**
    * 联机画面：他人插值/短外推；本地角色按摇杆即时预测（只影响绘制，不改权威状态）
-   * 这是相对单机仍「顿」的主因——原先要等服务端帧回来自己才会动。
    */
   _updateLockstepVisuals() {
     const elapsed = this._logicAt ? (Date.now() - this._logicAt) : 0;
-    const alpha = elapsed / FRAME_INTERVAL;
+    const alpha = Math.min(2, elapsed / FRAME_INTERVAL);
     const local = this.players[this.mySlot];
 
     for (let i = 0; i < this.entities.length; i++) {
@@ -769,10 +776,17 @@ class Game {
       if (alpha <= 1) {
         e.syncDraw(alpha);
       } else {
-        // 等帧时短暂外推，避免他人突然定住
+        // 等帧时外推：最多外推 0.5 帧，避免他人突然定住
         const t = Math.min(0.5, alpha - 1);
-        e.drawX = e.x + e.vx * LOCKSTEP_DT * t;
-        e.drawY = e.y + e.vy * LOCKSTEP_DT * t;
+        // 使用 vx/vy 作短外推，但若速度接近 0 则不外推防漂移
+        const speed = Math.hypot(e.vx, e.vy);
+        if (speed > 0.1) {
+          e.drawX = e.x + e.vx * LOCKSTEP_DT * t;
+          e.drawY = e.y + e.vy * LOCKSTEP_DT * t;
+        } else {
+          e.drawX = e.x;
+          e.drawY = e.y;
+        }
       }
     }
 
@@ -792,7 +806,10 @@ class Game {
 
     let input = this.input.peekVector(0);
     input = this.level.filterPlayerInput(p, input, this) || input;
-    const steps = elapsedMs / LOCAL_FRAME_MS;
+
+    // 限制最大预测步长：防止 rAF 延迟导致大跳（最多 3 步≈50ms）
+    const maxSteps = 3;
+    const steps = Math.min(maxSteps, Math.max(0, elapsedMs / LOCAL_FRAME_MS));
 
     let x = p.x + (input.vx || 0) * PLAYER_SPEED * steps;
     let y = p.y + (input.vy || 0) * PLAYER_SPEED * steps;
@@ -808,7 +825,7 @@ class Game {
     p.drawY = p.y;
     p.x = ox;
     p.y = oy;
-    // 只改绘制朝向，不碰权威 facing（避免影响判定）
+
     if (Math.abs(input.vx) > 0.12) {
       p.drawFacing = input.vx >= 0 ? 1 : -1;
     } else {
@@ -821,16 +838,18 @@ class Game {
       this.render();
     } else if (this.networkMode && this.lockstep) {
       if (this.state === 'playing' && this.network) {
-        this.network.uploadLocalInput(this.input.getNetworkInput());
+        const input = this.input.getNetworkInput();
+        const uploaded = this.network.uploadLocalInput(input);
+        if (uploaded) {
+          this.input.commitNetworkInput();
+        }
         const frames = this.network.pollLogicFrames();
         for (let i = 0; i < frames.length; i++) {
           this.stepNetworkFrame(frames[i].frameId, frames[i].inputs);
         }
         this._updateLockstepVisuals();
       }
-      if (!(this.network && this.network.isReconnecting)) {
-        this.render();
-      }
+      this.render();
     } else {
       this.update();
       for (let i = 0; i < this.entities.length; i++) {
@@ -850,9 +869,20 @@ class Game {
     this.gameLoop();
   }
 
+  showToast(text) {
+    if (this._toastTimer) { clearTimeout(this._toastTimer); this._toastTimer = null; }
+    this.ui.showBanner(text, '#ffe66d');
+    this._toastTimer = setTimeout(() => {
+      this.ui.hideBanner();
+      this._toastTimer = null;
+    }, 1800);
+  }
+
   async returnToMenu() {
     if (this._endTimer) clearTimeout(this._endTimer);
     this._endTimer = null;
+    if (this._toastTimer) { clearTimeout(this._toastTimer); this._toastTimer = null; }
+    this.ui.hideBanner();
     if (this.network) {
       try { await this.network.leaveRoom(); } catch (_) { this.network.cleanup(); }
       this.network = null;
