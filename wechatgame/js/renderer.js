@@ -6,16 +6,18 @@ const {
 const { hash2, shadeColor, hexToRgb } = require('./utils');
 const { decorateFloor, drawProp, drawFlower } = require('./scenery');
 class HD2DRenderer {
-  constructor(canvas) {
+  constructor(canvas, dpr = 1) {
     this.canvas = canvas;
+    this.dpr = dpr || 1;
     try {
       this.ctx = canvas.getContext('2d', { alpha: false });
     } catch (e) {
       this.ctx = canvas.getContext('2d');
     }
     if (!this.ctx) this.ctx = canvas.getContext('2d');
-    this.canvasW = canvas.width || CANVAS_W;
-    this.canvasH = canvas.height || CANVAS_H;
+    // canvasW/H 始终是逻辑分辨率（与 UI/触控一致）
+    this.canvasW = CANVAS_W;
+    this.canvasH = CANVAS_H;
     this.entityScale = MOBILE_ENTITY_SCALE;
     this.camera = { x: WORLD_W / 2, y: WORLD_H / 2 };
     this.viewScaleX = 1;
@@ -41,13 +43,19 @@ class HD2DRenderer {
     };
   }
 
-  /** 屏幕尺寸变化时重建缓冲与特效层 */
-  resize(w, h) {
+  /** 屏幕尺寸变化时重建缓冲与特效层（w/h 为逻辑像素） */
+  resize(w, h, dpr) {
     this.canvasW = w;
     this.canvasH = h;
+    if (dpr) this.dpr = dpr;
+    const ratio = this.dpr || 1;
     if (this.canvas) {
-      this.canvas.width = w;
-      this.canvas.height = h;
+      this.canvas.width = Math.floor(w * ratio);
+      this.canvas.height = Math.floor(h * ratio);
+    }
+    if (this.ctx) {
+      this.ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      this.ctx.imageSmoothingEnabled = true;
     }
     this.fxOverlay = null;
     this.updateCamera();
@@ -342,6 +350,19 @@ class HD2DRenderer {
     }
   }
 
+  drawLocalMarker(ctx, x, y) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y + 2, 16, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.font = 'bold 10px sans-serif';
+    ctx.textAlign = 'center';
+    const r = this.dpr || 1;
+    ctx.fillText('我', Math.round(x * r) / r, Math.round((y - 22) * r) / r);
+  }
+
   render(gameMap, entities, players, level, game) {
     this.time++;
     const ctx = this.ctx;
@@ -383,16 +404,23 @@ class HD2DRenderer {
     const all = this._sorted;
     all.length = 0;
     for (let i = 0; i < entities.length; i++) all.push(entities[i]);
-    all.sort((a, b) => a.y - b.y);
+    all.sort((a, b) => {
+      const ay = a.drawY != null ? a.drawY : a.y;
+      const by = b.drawY != null ? b.drawY : b.y;
+      return ay - by;
+    });
 
     for (let i = 0; i < all.length; i++) {
       const e = all[i];
+      const dx = e.drawX != null ? e.drawX : e.x;
+      const dy = e.drawY != null ? e.drawY : e.y;
       ctx.save();
-      ctx.translate(e.x, e.y);
+      ctx.translate(dx, dy);
       ctx.scale(entKX, entKY);
-      ctx.translate(-e.x, -e.y);
-      this.drawRobot(ctx, e.x, e.y, e.facing, e.animFrame, e.state,
+      ctx.translate(-dx, -dy);
+      this.drawRobot(ctx, dx, dy, e.facing, e.animFrame, e.state,
         e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed);
+      if (e.isLocal) this.drawLocalMarker(ctx, dx, dy);
       ctx.restore();
     }
 

@@ -30,7 +30,8 @@ async function getRoom(event) {
       status: doc.status,
       players: Array.isArray(doc.players) ? doc.players : [],
       hostId: doc.hostId,
-      maxPlayers: doc.maxPlayers || MAX_PLAYERS
+      maxPlayers: doc.maxPlayers || MAX_PLAYERS,
+      seed: typeof doc.seed === 'number' ? doc.seed : undefined
     };
   } catch (e) {
     return { ok: false, error: '房间不存在或无法读取' };
@@ -151,12 +152,12 @@ async function startGame(openid, event) {
     data: {
       status: 'playing',
       levelId: event.levelId || doc.levelId,
-      inputs: {},
-      snapshot: null,
+      seed: typeof event.seed === 'number' ? event.seed : Date.now(),
       updatedAt: Date.now()
     }
   });
-  return { ok: true, code, playerCount: players.length, players };
+  const seed = typeof event.seed === 'number' ? event.seed : Date.now();
+  return { ok: true, code, playerCount: players.length, players, seed };
 }
 
 async function leaveRoom(openid, event) {
@@ -187,6 +188,171 @@ async function leaveRoom(openid, event) {
   }
 }
 
+/** 房主推送世界快照（服务端写库，不受客户端读权限限制） */
+async function pushSnap(event) {
+  const code = String(event.code || '').trim().toUpperCase();
+  if (!code || !event.payload) return { ok: false, error: '参数无效' };
+  const payload = String(event.payload);
+  const t = Date.now();
+  try {
+    await db.collection(COLLECTION).doc(`snap_${code}`).set({
+      data: { payload, t, n: event.n || 0 }
+    });
+  } catch (e) {
+    try {
+      await db.collection(COLLECTION).doc(`snap_${code}`).update({
+        data: { payload, t, n: event.n || 0 }
+      });
+    } catch (e2) {
+      return { ok: false, error: '写入快照失败' };
+    }
+  }
+  // 同步一份到房间文档，方便 Guest 用 get 拉取
+  try {
+    await db.collection(COLLECTION).doc(code).update({
+      data: { syncPayload: payload, syncAt: t }
+    });
+  } catch (_) { /* ignore */ }
+  return { ok: true, t };
+}
+
+async function pullSnap(event) {
+  const code = String(event.code || '').trim().toUpperCase();
+  if (!code) return { ok: false, error: '房间码无效' };
+  try {
+    const snap = normalizeDoc(await db.collection(COLLECTION).doc(`snap_${code}`).get());
+    if (snap && snap.payload) {
+      return { ok: true, payload: snap.payload, t: snap.t || 0 };
+    }
+  } catch (_) { /* fallthrough */ }
+  try {
+    const room = normalizeDoc(await db.collection(COLLECTION).doc(code).get());
+    if (room && room.syncPayload) {
+      return { ok: true, payload: room.syncPayload, t: room.syncAt || 0 };
+    }
+  } catch (_) { /* ignore */ }
+  return { ok: true, payload: null, t: 0 };
+}
+
+async function pushInput(event) {
+  const code = String(event.code || '').trim().toUpperCase();
+  const slot = Number(event.slot);
+  if (!code || !Number.isFinite(slot) || slot < 1) return { ok: false, error: '参数无效' };
+  const data = {
+    vx: Number(event.vx) || 0,
+    vy: Number(event.vy) || 0,
+    punch: event.punch ? 1 : 0,
+    slot,
+    t: Date.now()
+  };
+  try {
+    await db.collection(COLLECTION).doc(`in_${code}_${slot}`).set({ data });
+  } catch (e) {
+    try {
+      await db.collection(COLLECTION).doc(`in_${code}_${slot}`).update({ data });
+    } catch (e2) {
+      return { ok: false, error: '写入输入失败' };
+    }
+  }
+  return { ok: true };
+}
+
+async function pullInputs(event) {
+  const code = String(event.code || '').trim().toUpperCase();
+  const count = Math.min(MAX_PLAYERS, Number(event.playerCount) || MAX_PLAYERS);
+  if (!code) return { ok: false, error: '房间码无效' };
+  const inputs = {};
+  for (let slot = 1; slot < count; slot++) {
+    try {
+      const doc = normalizeDoc(await db.collection(COLLECTION).doc(`in_${code}_${slot}`).get());
+      if (doc) {
+        inputs[String(slot)] = {
+          vx: Number(doc.vx) || 0,
+          vy: Number(doc.vy) || 0,
+          punch: !!doc.punch
+        };
+      }
+    } catch (_) { /* ignore */ }
+  }
+  return { ok: true, inputs };
+}
+
+function genShort6() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let s = '';
+  for (let i = 0; i < 6; i++) s += chars[(Math.random() * chars.length) | 0];
+  return s;
+}
+
+async function bindLockstepCode(event) {
+  const accessInfo = String(event.accessInfo || '').trim();
+  if (!accessInfo) return { ok: false, error: 'accessInfo 为空' };
+  const COL = 'boxing_room_codes';
+
+  let lastErr = '';
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const short = genShort6();
+    const payload = {
+      code: short,
+      accessInfo,
+      type: 'lockstep_alias',
+      createdAt: Date.now(),
+      expireAt: Date.now() + 2 * 60 * 60 * 1000
+    };
+    try {
+      await db.collection(COL).doc(short).set({ data: payload });
+      return { ok: true, code: short, accessInfo };
+    } catch (e) {
+      lastErr = (e && e.message) || String(e);
+      try {
+        await db.collection(COLLECTION).doc(short).set({
+          data: Object.assign({}, payload, { status: 'alias' })
+        });
+        return { ok: true, code: short, accessInfo };
+      } catch (e2) {
+        lastErr = (e2 && e2.message) || String(e2);
+      }
+    }
+  }
+  return {
+    ok: false,
+    error: '短房间码生成失败：请在云开发创建集合 boxing_room_codes，并重新上传部署云函数 boxingOnline。' +
+      (lastErr ? ` (${lastErr})` : '')
+  };
+}
+
+async function resolveLockstepCode(event) {
+  const input = String(event.code || '').trim();
+  if (!input) return { ok: false, error: '房间码无效' };
+  const raw = input.toUpperCase();
+
+  // 长串视为 accessInfo
+  if (input.length > 12) return { ok: true, code: input, accessInfo: input };
+
+  const tryRead = async (col) => {
+    const got = await db.collection(col).doc(raw).get();
+    return normalizeDoc(got);
+  };
+
+  let doc = null;
+  try {
+    doc = await tryRead('boxing_room_codes');
+  } catch (_) { /* ignore */ }
+  if (!doc) {
+    try {
+      doc = await tryRead(COLLECTION);
+    } catch (_) { /* ignore */ }
+  }
+  if (!doc || !doc.accessInfo) return { ok: false, error: '房间码不存在或已失效' };
+  if (doc.type && doc.type !== 'lockstep_alias' && !doc.accessInfo) {
+    return { ok: false, error: '房间码类型不匹配' };
+  }
+  if (doc.expireAt && Date.now() > doc.expireAt) {
+    return { ok: false, error: '房间码已过期，请让房主重新创建' };
+  }
+  return { ok: true, code: raw, accessInfo: String(doc.accessInfo) };
+}
+
 exports.main = async (event) => {
   const wxContext = cloud.getWXContext();
   const openid = wxContext.OPENID || ('anon_' + Date.now());
@@ -197,5 +363,11 @@ exports.main = async (event) => {
   if (action === 'start') return startGame(openid, event);
   if (action === 'leave') return leaveRoom(openid, event);
   if (action === 'get' || action === 'info') return getRoom(event);
+  if (action === 'pushSnap') return pushSnap(event);
+  if (action === 'pullSnap') return pullSnap(event);
+  if (action === 'pushInput') return pushInput(event);
+  if (action === 'pullInputs') return pullInputs(event);
+  if (action === 'bindCode') return bindLockstepCode(event);
+  if (action === 'resolveCode') return resolveLockstepCode(event);
   return { ok: false, error: '未知操作' };
 };

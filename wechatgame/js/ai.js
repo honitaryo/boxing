@@ -21,12 +21,12 @@ class AIController {
     this.avoidPoints = points || [];
   }
 
-  update(players) {
+  update(players, dt = 1) {
     const e = this.entity;
     if (e.state === 'ko' || e.state === 'stun' || e.state === 'punch') return false;
 
-    this.changeDirTimer--;
-    this.punchTimer--;
+    this.changeDirTimer -= dt;
+    this.punchTimer -= dt;
 
     if (this.mode === 'follow' && this.followCmd) {
       return this.updateFollow();
@@ -36,7 +36,7 @@ class AIController {
       return this.updateErratic(players);
     }
 
-    return this.updateNormal(players);
+    return this.updateNormal(players, dt);
   }
 
   updateFollow() {
@@ -75,12 +75,12 @@ class AIController {
     return this.maybePunch(players, 0.04, 0.005);
   }
 
-  updateNormal(players) {
+  updateNormal(players, dt = 1) {
     const e = this.entity;
     const aggressive = this.mode === 'aggressive';
 
     if (this.pauseTimer > 0) {
-      this.pauseTimer--;
+      this.pauseTimer -= dt;
       e.vx *= 0.85;
       e.vy *= 0.85;
     } else {

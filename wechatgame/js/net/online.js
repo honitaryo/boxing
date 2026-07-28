@@ -1,37 +1,123 @@
 /**
- * 线上联机：微信云开发房间 + 实时库同步
- * Host 权威模拟；Guest 上报输入并接收状态快照；最多 4 人
+ * 微信小游戏联机（对齐官方房间服务 + 帧同步）
+ *
+ * 房间服务：https://developers.weixin.qq.com/minigame/dev/guide/open-ability/roomservice.html
+ * 帧同步：https://developers.weixin.qq.com/minigame/dev/guide/open-ability/lock-step.html
+ *
+ * 流程：login → createRoom/joinRoom → broadcast START → 全员 startGame
+ *      → onGameStart → onSyncFrame 入队 → 抖动缓冲后按 gameTick 消费
+ * 断线：onLogout→login；对局中 onDisconnect→reconnect(maxFrameId)→onSyncFrame 补帧
+ *
+ * 注意：createRoom / joinRoom / broadcastInRoom / startGame / getRoomInfo 等
+ * 「以 Promise 风格调用：不支持」，必须只走 success/fail，禁止先调一次再兜底。
  */
-const { createLevel } = require('../levels/registry');
-const { GameMap } = require('../map');
 const { MAX_ONLINE_PLAYERS } = require('../config');
-const { ensureCloud, formatCloudError } = require('../cloud');
+const { bindShortCode, resolveRoomCode, isShortCode } = require('../roomAlias');
 
-const COLLECTION = 'boxing_rooms';
-const HOST_PUSH_MS = 120;
-const GUEST_PUSH_MS = 80;
-const LOBBY_POLL_MS = 800;
+/** 与 game.json lockStepOptions.gameTick 保持一致 */
+const FRAME_INTERVAL = 33;
+/** 单人模式按 rAF≈60fps 推进，联机逻辑帧应对齐该手感 */
+const LOCAL_FRAME_MS = 1000 / 60;
+/** 联机每逻辑帧相对单人一帧的时间倍率（≈1.98） */
+const LOCKSTEP_DT = FRAME_INTERVAL / LOCAL_FRAME_MS;
+/** 抖动缓冲：2 帧约 66ms，兼顾流畅与延迟 */
+const FRAME_JITTER = 2;
+/** 非重连时单次 rAF 最多推进逻辑帧；稳态保持 1，仅严重积压时追 1 帧 */
+const MAX_FRAMES_PER_TICK = 2;
+/** 重连补帧时单次上限 */
+const MAX_RECONNECT_FRAMES_PER_TICK = 12;
+/** 超过该缓冲才允许额外追帧，避免轻微抖动就双步跳动 */
+const CATCHUP_THRESHOLD = 8;
 
-function genCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let s = '';
-  for (let i = 0; i < 5; i++) s += chars[(Math.random() * chars.length) | 0];
-  return s;
+/** 房间状态（getRoomInfo / getLastRoomInfo） */
+const ROOM_STATE = {
+  teaming: 1,
+  gameStart: 2,
+  gameEnd: 3,
+  destroyed: 4,
+  waitBattle: 5
+};
+
+function formatWxErr(err, fallback) {
+  if (!err) return fallback || '未知错误';
+  if (typeof err === 'string') return err;
+  const code = err.errCode != null ? err.errCode : err.code;
+  const msg = err.errMsg || err.message || err.msg || '';
+  const base = msg || fallback || '未知错误';
+  if (code != null && code !== 0) return `${base} (errCode=${code})`;
+  return base;
 }
 
-function normalizeDoc(got) {
-  if (!got) return null;
-  let data = got.data;
-  if (Array.isArray(data)) data = data[0];
-  return data || null;
+/**
+ * 房间服务 API 统一回调封装（不依赖 Promise 返回值，避免双次调用）
+ */
+function gsmCall(fn, opts) {
+  return new Promise((resolve, reject) => {
+    if (typeof fn !== 'function') {
+      reject(new Error('接口不可用'));
+      return;
+    }
+    let done = false;
+    const ok = (res) => { if (!done) { done = true; resolve(res); } };
+    const bad = (err) => { if (!done) { done = true; reject(err || new Error('调用失败')); } };
+    try {
+      fn(Object.assign({}, opts || {}, { success: ok, fail: bad }));
+    } catch (e) {
+      bad(e);
+    }
+  });
 }
 
-function snapDocId(code) {
-  return `snap_${code}`;
+/** memberExtInfo 官方上限 32 字节（UTF-8） */
+function utf8Len(str) {
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).length;
+  let n = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+  }
+  return n;
 }
 
-function inputDocId(code, slot) {
-  return `in_${code}_${slot}`;
+function buildMemberExt(displayName) {
+  let name = String(displayName || '玩家').slice(0, 12);
+  let ext = JSON.stringify({ name });
+  while (utf8Len(ext) > 32 && name.length > 1) {
+    name = name.slice(0, -1);
+    ext = JSON.stringify({ name });
+  }
+  if (utf8Len(ext) > 32) {
+    name = 'P';
+    ext = JSON.stringify({ name });
+  }
+  return { name, ext };
+}
+
+function extractMembers(info) {
+  if (!info) return [];
+  const room =
+    info.roomInfo ||
+    (info.data && info.data.roomInfo) ||
+    info;
+  const raw =
+    room.memberList ||
+    room.memberInfoList ||
+    room.memberInfo ||
+    info.memberList ||
+    info.memberInfoList ||
+    (info.data && (info.data.memberList || info.data.memberInfoList)) ||
+    [];
+  return Array.isArray(raw) ? raw : [];
+}
+
+function unwrapRoomPayload(info) {
+  if (!info) return null;
+  if (info.roomInfo) return Object.assign({}, info, info.roomInfo);
+  if (info.data && info.data.roomInfo) {
+    return Object.assign({}, info.data, info.data.roomInfo);
+  }
+  if (info.data && !info.memberList) return Object.assign({}, info, info.data);
+  return info;
 }
 
 class OnlineNetwork {
@@ -41,629 +127,771 @@ class OnlineNetwork {
     this.onMatchStart = onMatchStart || (() => {});
     this.getGame = getGame;
 
-    this.isHost = false;
-    this.slot = 0;
-    this.code = '';
+    this.server = null;
+    this.loggedIn = false;
+    this.accessInfo = '';
+    this.shortCode = '';
+    this.clientId = null;
+    this.isOwner = false;
     this.levelId = 'plaza';
-    this.playerCount = 1;
-    this.players = [];
-    this.openId = '';
-
-    this.latestGuestInputs = {}; // slot -> {vx,vy,punch}
-    this._punchLatch = {};
-    this._watchers = [];
-    this._hostTimer = null;
-    this._guestTimer = null;
-    this._lobbyTimer = null;
-    this._started = false;
-  }
-
-  setStatus(msg) {
-    this.onStatus(msg);
-  }
-
-  /** Host 每帧取远程玩家输入；punch 边沿锁存 */
-  consumeGuestInput(slot) {
-    const src = this.latestGuestInputs[slot];
-    if (!src) return null;
-    if (!this._punchLatch[slot]) this._punchLatch[slot] = { down: false };
-    const latch = this._punchLatch[slot];
-    const punch = !!src.punch && !latch.down;
-    latch.down = !!src.punch;
-    return { vx: src.vx || 0, vy: src.vy || 0, punch };
-  }
-
-  async _call(action, data = {}) {
-    await ensureCloud();
-    let res;
-    try {
-      res = await wx.cloud.callFunction({
-        name: 'boxingOnline',
-        data: { action, ...data }
-      });
-    } catch (e) {
-      const err = new Error(formatCloudError(e));
-      err.cause = e;
-      throw err;
-    }
-    const result = res.result || {};
-    if (result.ok === false) throw new Error(result.error || '云函数返回失败');
-    return result;
-  }
-
-  async createRoom(levelId, displayName) {
-    this.cleanup();
-    this.isHost = true;
-    this.levelId = levelId || 'plaza';
-    this.setStatus('正在创建房间…');
-    await ensureCloud();
-
-    let lastErr = null;
-    try {
-      const r = await this._call('create', {
-        levelId: this.levelId,
-        name: displayName || 'P1',
-        maxPlayers: MAX_ONLINE_PLAYERS
-      });
-      this._applyRoomMeta(r);
-      this.setStatus(`房间 ${this.code} · 等待好友加入`);
-      this._startLobbyWatch();
-      return r;
-    } catch (e) {
-      lastErr = e;
-      console.warn('[online] 云函数创建失败，尝试直写数据库', e);
-    }
-
-    try {
-      return await this._createRoomFallback(levelId, displayName);
-    } catch (e2) {
-      console.error('[online] 直写数据库也失败', e2);
-      const msg1 = formatCloudError(lastErr);
-      const msg2 = formatCloudError(e2);
-      throw new Error(msg2 || msg1 || '创建房间失败');
-    }
-  }
-
-  async _createRoomFallback(levelId, displayName) {
-    await ensureCloud();
-    const db = wx.cloud.database();
-    const code = genCode();
-    const openId = 'local_' + Date.now().toString(36);
-    this.openId = openId;
-    const doc = {
-      code,
-      hostId: openId,
-      levelId: levelId || 'plaza',
-      status: 'lobby',
-      maxPlayers: MAX_ONLINE_PLAYERS,
-      players: [{ openId, slot: 0, name: displayName || 'P1' }],
-      inputs: {},
-      snapshot: null,
-      updatedAt: Date.now()
-    };
-    try {
-      await db.collection(COLLECTION).doc(code).set({ data: doc });
-    } catch (e) {
-      // 部分环境 set 受限，再试 add（无自定义 id）
-      try {
-        const addRes = await db.collection(COLLECTION).add({ data: doc });
-        if (addRes && addRes._id) {
-          // 用系统 id 作为房间码不友好，仍抛出并提示建集合/权限
-        }
-      } catch (_) { /* ignore */ }
-      throw e;
-    }
-    this.code = code;
+    this.netSeed = (Date.now() ^ (Math.random() * 1e9)) >>> 0;
+    this.members = [];
     this.slot = 0;
-    this.isHost = true;
-    this.levelId = doc.levelId;
-    this.players = doc.players;
     this.playerCount = 1;
-    this.setStatus(`房间 ${code} · 等待好友加入`);
-    this.onLobby(this._lobbyPayload());
-    this._startLobbyWatch();
-    return { code, slot: 0, players: doc.players };
+    this.clientToSlot = {};
+
+    this._bound = false;
+    this._started = false;
+    this._gameStarted = false;
+    this._startingMatch = false;
+    this._lastMemberCount = 0;
+    this._checkingLastRoom = false;
+
+    this.frames = [];
+    this.frameStart = false;
+    this.frameInterval = FRAME_INTERVAL;
+    this.frameJitLength = FRAME_JITTER;
+    this.currFrameIndex = 0;
+    this.svrFrameIndex = 0;
+    this.startTime = 0;
+    this.hasSetStart = false;
+
+    // 断线重连 / 补帧（官方：reconnect 回调 maxFrameId + onSyncFrame 补帧）
+    this.reconnecting = false;
+    this.reconnectMaxFrameId = 0;
+    this._reconnectTimer = null;
+    this.isLogout = false;
+    this.isDisconnect = false;
+
+    this._lastUploadAt = 0;
+    this._lastUploadKey = '';
+    this._lastPunchSent = false;
+    this._lastQueuedFrameId = -1;
   }
 
-  async joinRoom(code, displayName) {
-    this.cleanup();
-    this.isHost = false;
-    const c = String(code || '').trim().toUpperCase();
-    if (!c) throw new Error('请输入房间码');
-    this.setStatus('正在加入…');
-    await ensureCloud();
+  setStatus(msg) { this.onStatus(msg); }
+  get isHost() { return this.isOwner; }
+  get code() { return this.shortCode || this.accessInfo; }
 
-    try {
-      const r = await this._call('join', { code: c, name: displayName || '玩家' });
-      this._applyRoomMeta(r);
-      this.setStatus(`已加入 ${this.code} · 等待房主开始`);
-      this._startLobbyWatch();
-      return r;
-    } catch (e) {
-      console.warn('[online] 云函数加入失败，尝试直读数据库', e);
+  _ensureServer() {
+    if (typeof wx === 'undefined' || !wx.getGameServerManager) {
+      throw new Error('当前基础库不支持游戏服务，请升级微信/开发者工具');
+    }
+    if (!this.server) {
+      this.server = wx.getGameServerManager();
+      this._bindServerEvents();
+    }
+    return this.server;
+  }
+
+  _bindServerEvents() {
+    if (this._bound || !this.server) return;
+    this._bound = true;
+    const s = this.server;
+
+    s.onRoomInfoChange((res) => {
+      this._applyRoomInfo(res);
+    });
+
+    // 文档：broadcastInRoom → onBroadcast；demo：收到 START 后全员 startGame
+    s.onBroadcast((res) => {
       try {
-        return await this._joinRoomFallback(c, displayName);
-      } catch (e2) {
-        throw new Error(formatCloudError(e2) || formatCloudError(e));
+        const raw = res && (res.msg != null ? res.msg : res);
+        let msg = raw;
+        if (typeof raw === 'string') {
+          if (raw === 'START' || raw === 'go') {
+            msg = { type: 'go' };
+          } else {
+            try { msg = JSON.parse(raw); } catch (_) { msg = { type: 'raw', raw }; }
+          }
+        }
+        this._onRoomBroadcast(msg);
+      } catch (e) {
+        console.warn('[lockstep] broadcast parse', e, res);
+      }
+    });
+
+    s.onGameStart(() => this._onGameStart());
+    s.onSyncFrame((res) => this._onSyncFrame(res));
+
+    // 文档：房间服务与游戏服务是两条连接
+    // 开局前关注 onLogout → login；开局后关注 onDisconnect → reconnect
+    s.onLogout(() => {
+      console.warn('[lockstep] onLogout');
+      this.loggedIn = false;
+      this.isLogout = true;
+      this.setStatus('房间服务断开，重连中…');
+      this._scheduleRelink();
+    });
+
+    s.onDisconnect((res) => {
+      console.warn('[lockstep] onDisconnect', res);
+      this.isDisconnect = true;
+      // type===game 时为对局连接断开，必须 reconnect 才能补帧
+      if (!this._gameStarted && !this.accessInfo) return;
+      this.setStatus('对局连接断开，重连中…');
+      this._scheduleRelink();
+    });
+
+    s.onGameEnd(() => {
+      this._gameStarted = false;
+      this._started = false;
+      this.frameStart = false;
+      this.reconnecting = false;
+      this.setStatus('对局已结束');
+    });
+  }
+
+  /**
+   * 按官方顺序重连：若 logout 先 login，若已开局再 reconnect(accessInfo)
+   * 重连成功后用 maxFrameId + onSyncFrame 补帧，不可丢弃旧 frameId
+   */
+  _scheduleRelink() {
+    if (this._reconnectTimer) return;
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      this._relinkOnce();
+    }, 200);
+  }
+
+  async _relinkOnce() {
+    if (!this.server || !this.accessInfo) return;
+    try {
+      if (this.isLogout || !this.loggedIn) {
+        const maybe = this.server.login();
+        if (maybe && typeof maybe.then === 'function') await maybe;
+        else await gsmCall((opt) => this.server.login(opt));
+        this.loggedIn = true;
+        this.isLogout = false;
+      }
+      if (this._gameStarted || this.isDisconnect) {
+        this.reconnecting = true;
+        const res = await gsmCall(
+          (opt) => this.server.reconnect(opt),
+          { accessInfo: this.accessInfo }
+        );
+        const data = (res && res.data) || res || {};
+        this.reconnectMaxFrameId = data.maxFrameId != null ? data.maxFrameId : (res.maxFrameId || 0);
+        this.isDisconnect = false;
+        this.setStatus(
+          this.reconnectMaxFrameId
+            ? `重连成功，补帧至 ${this.reconnectMaxFrameId}…`
+            : '重连成功'
+        );
+        // 若服务端已追上（无积压），尽快结束补帧态
+        if (this.svrFrameIndex >= this.reconnectMaxFrameId) {
+          this._finishReconnect();
+        }
+      } else {
+        this.setStatus('房间服务已恢复');
+      }
+    } catch (e) {
+      console.warn('[lockstep] relink fail', e);
+      this.setStatus(formatWxErr(e, '重连失败，稍后重试'));
+      this._scheduleRelink();
+    }
+  }
+
+  _finishReconnect() {
+    if (!this.reconnecting) return;
+    this.reconnecting = false;
+    // 对齐 demo：按已追到的帧号校正本地墙钟，避免补帧后节奏错乱
+    const fid = Math.max(this.currFrameIndex, this.reconnectMaxFrameId, this.svrFrameIndex);
+    this.startTime = Date.now() - this.frameInterval * Math.max(1, fid);
+    this.hasSetStart = true;
+    this.frameStart = true;
+    this.setStatus('补帧完成');
+  }
+
+  get isReconnecting() {
+    return !!this.reconnecting;
+  }
+
+  async _login() {
+    const s = this._ensureServer();
+    if (this.loggedIn) return;
+    this.setStatus('正在登录游戏服务…');
+    try {
+      // login 支持 Promise；若无 then 则走回调
+      const maybe = s.login();
+      if (maybe && typeof maybe.then === 'function') await maybe;
+      else await gsmCall((opt) => s.login(opt));
+      this.loggedIn = true;
+    } catch (e) {
+      this.loggedIn = false;
+      throw new Error(formatWxErr(e, '登录游戏服务失败') + '。请用正式 AppID + 真机预览');
+    }
+    // 文档：断线重连后可用 getLastRoomInfo 恢复未结束对局
+    this._maybeResumeLastRoom();
+  }
+
+  _maybeResumeLastRoom() {
+    if (this._checkingLastRoom || !this.server || !this.server.getLastRoomInfo) return;
+    this._checkingLastRoom = true;
+    gsmCall((opt) => this.server.getLastRoomInfo(opt))
+      .then((res) => {
+        const data = (res && res.data) || res || {};
+        const roomInfo = data.roomInfo;
+        const access = data.accessInfo || '';
+        if (!roomInfo || !access) return;
+        if (roomInfo.roomState !== ROOM_STATE.gameStart) return;
+        if (typeof wx === 'undefined' || !wx.showModal) return;
+
+        wx.showModal({
+          title: '温馨提示',
+          content: '检测到尚未结束的对局，是否重连继续？',
+          success: (modalRes) => {
+            if (!modalRes.confirm) return;
+            this.accessInfo = access;
+            this._applyRoomInfo(roomInfo);
+            this.setStatus('正在重连对局…');
+            gsmCall((opt) => this.server.reconnect(opt), { accessInfo: access })
+              .then((connectRes) => {
+                const data = (connectRes && connectRes.data) || connectRes || {};
+                this.reconnectMaxFrameId = data.maxFrameId != null
+                  ? data.maxFrameId
+                  : (connectRes.maxFrameId || 0);
+                this.reconnecting = true;
+                this._started = true;
+                this._onGameStart();
+              })
+              .catch((e) => {
+                this.setStatus(formatWxErr(e, '重连失败，请重新开房间'));
+              });
+          }
+        });
+      })
+      .catch(() => { /* 无历史房间 */ })
+      .then(() => { this._checkingLastRoom = false; });
+  }
+
+  _parseExt(ext) {
+    if (!ext) return {};
+    if (typeof ext === 'object') return ext;
+    try { return JSON.parse(ext); } catch (_) { return { name: String(ext) }; }
+  }
+
+  _rebuildSeatMap(memberList) {
+    const list = (memberList && memberList.length ? memberList : this.members).slice();
+    list.sort((a, b) => Number(a.clientId) - Number(b.clientId));
+    const map = {};
+    list.forEach((m, i) => {
+      m.slot = i;
+      map[String(m.clientId)] = i;
+    });
+    this.members = list;
+    this.clientToSlot = map;
+    this.playerCount = Math.max(1, list.length);
+    if (this.clientId != null && map[String(this.clientId)] != null) {
+      this.slot = map[String(this.clientId)];
+    }
+    return map;
+  }
+
+  _applyRoomInfo(info) {
+    if (!info) return;
+    const root = unwrapRoomPayload(info);
+    const list = extractMembers(info);
+    const members = list.map((m, i) => {
+      const ext = this._parseExt(m.memberExtInfo || m.extInfo);
+      const role = m.role;
+      return {
+        clientId: m.clientId != null ? m.clientId : (m.clientID != null ? m.clientID : i),
+        openId: m.openId || m.openid || '',
+        slot: i,
+        name: ext.name || m.nickname || ('P' + (i + 1)),
+        isOwner: !!(m.isOwner || role === 1 || role === 'owner'),
+        posNum: m.posNum,
+        isReady: !!m.isReady
+      };
+    });
+
+    // 房间 seed（needGameSeed / 服务端下发）
+    if (root) {
+      const seed = root.seed != null ? root.seed : root.gameSeed;
+      if (seed != null && seed !== '') {
+        const n = typeof seed === 'number' ? seed : parseInt(String(seed), 10);
+        if (!isNaN(n)) this.netSeed = n >>> 0;
       }
     }
-  }
 
-  async _joinRoomFallback(code, displayName) {
-    await ensureCloud();
-    const db = wx.cloud.database();
-    const ref = db.collection(COLLECTION).doc(code);
-    const got = await ref.get();
-    const doc = normalizeDoc(got);
-    if (!doc) throw new Error('房间不存在');
-    if (doc.status !== 'lobby') throw new Error('对局已开始或已关闭');
-    const cur = Array.isArray(doc.players) ? doc.players : [];
-    if (cur.length >= (doc.maxPlayers || MAX_ONLINE_PLAYERS)) {
-      throw new Error('房间已满');
+    this._rebuildSeatMap(members);
+
+    if (this.isOwner) {
+      const me = this.members.find(m => String(m.clientId) === String(this.clientId));
+      if (me) me.isOwner = true;
     }
-    const openId = 'local_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-    this.openId = openId;
-    const slot = cur.length;
-    const players = cur.concat([{ openId, slot, name: displayName || ('P' + (slot + 1)) }]);
-    await ref.update({ data: { players, updatedAt: Date.now() } });
-    this.code = code;
-    this.slot = slot;
-    this.isHost = false;
-    this.levelId = doc.levelId;
-    this.players = players;
-    this.playerCount = players.length;
-    this.setStatus(`已加入 ${code} · 等待房主开始`);
-    this.onLobby(this._lobbyPayload());
-    this._startLobbyWatch();
-    return { code, slot, players };
-  }
 
-  _applyRoomMeta(r) {
-    this.code = r.code;
-    this.slot = r.slot;
-    this.openId = r.openId || this.openId;
-    this.levelId = r.levelId || this.levelId;
-    this.players = r.players || [];
-    this.playerCount = this.players.length;
     this.onLobby(this._lobbyPayload());
+
+    if (this.isOwner && this.members.length > this._lastMemberCount && this.members.length >= 2) {
+      this._broadcast({
+        type: 'config',
+        levelId: this.levelId,
+        seed: this.netSeed,
+        shortCode: this.shortCode
+      }).catch(() => {});
+    }
+    this._lastMemberCount = this.members.length;
+
+    if (this.members.length >= 2) {
+      this.setStatus(this.isOwner
+        ? `已有 ${this.members.length} 人 · 可以开始对战`
+        : `已有 ${this.members.length} 人 · 等待房主开始`);
+    }
   }
 
   _lobbyPayload() {
     return {
-      code: this.code,
-      isHost: this.isHost,
+      code: this.shortCode || this.accessInfo,
+      shortCode: this.shortCode,
+      accessInfo: this.accessInfo,
+      isHost: !!this.isOwner,
       slot: this.slot,
       levelId: this.levelId,
-      players: this.players.slice(),
-      playerCount: this.players.length,
-      status: this._started ? 'playing' : 'lobby'
+      players: this.members.map(m => ({
+        slot: m.slot,
+        name: m.name,
+        clientId: m.clientId,
+        isOwner: !!m.isOwner
+      })),
+      playerCount: this.playerCount,
+      status: this._gameStarted ? 'playing' : 'lobby'
     };
   }
 
-  _startLobbyWatch() {
-    this._stopLobbyWatch();
-    this._lobbyTimer = setInterval(() => this._pollLobby(), LOBBY_POLL_MS);
-    this._pollLobby();
-    try {
-      const db = wx.cloud.database();
-      const watcher = db.collection(COLLECTION).doc(this.code).watch({
-        onChange: (snap) => {
-          const docs = snap.docs || [];
-          const doc = docs[0];
-          if (doc) this._onRoomDoc(doc);
-        },
-        onError: (err) => {
-          console.warn('[online] watch 失败，改用轮询', err);
-        }
-      });
-      this._watchers.push(watcher);
-    } catch (_) { /* ignore */ }
+  async _broadcast(obj) {
+    if (!this.server) return;
+    const msg = typeof obj === 'string' ? obj : JSON.stringify(obj);
+    // broadcastInRoom 不支持 Promise 风格，只走回调
+    await gsmCall((opt) => this.server.broadcastInRoom(opt), { msg });
   }
 
-  _stopLobbyWatch() {
-    if (this._lobbyTimer) {
-      clearInterval(this._lobbyTimer);
-      this._lobbyTimer = null;
+  _onRoomBroadcast(msg) {
+    if (!msg) return;
+    if (msg === 'START' || msg.type === 'go' || msg.type === 'START') {
+      if (msg.levelId) this.levelId = msg.levelId;
+      if (typeof msg.seed === 'number') this.netSeed = msg.seed >>> 0;
+      if (msg.shortCode) this.shortCode = msg.shortCode;
+      this._invokeStartGame();
+      return;
     }
-  }
-
-  /** 从云端拉取最新房间（开战/大厅同步用） */
-  async refreshRoom(options = {}) {
-    if (!this.code) throw new Error('房间码无效');
-    const preferCloud = !!options.preferCloud;
-
-    const apply = (doc, status) => {
-      if (Array.isArray(doc.players)) {
-        this.players = doc.players;
-        this.playerCount = doc.players.length;
-      }
-      if (doc.levelId) this.levelId = doc.levelId;
-      if (status) this._lastStatus = status;
+    if (msg.type === 'config') {
+      if (msg.levelId) this.levelId = msg.levelId;
+      if (typeof msg.seed === 'number') this.netSeed = msg.seed >>> 0;
+      if (msg.shortCode) this.shortCode = msg.shortCode;
       this.onLobby(this._lobbyPayload());
-      return {
-        code: this.code,
-        players: this.players.slice(),
-        levelId: this.levelId,
-        status: status || 'lobby'
-      };
-    };
-
-    if (preferCloud) {
-      try {
-        const r = await this._call('get', { code: this.code });
-        return apply(
-          { players: r.players, levelId: r.levelId },
-          r.status || 'lobby'
-        );
-      } catch (e) {
-        console.warn('[online] get 云函数失败，改读数据库', e);
-      }
     }
-
-    await ensureCloud();
-    const db = wx.cloud.database();
-    const got = await db.collection(COLLECTION).doc(this.code).get();
-    const doc = normalizeDoc(got);
-    if (!doc) throw new Error('无法读取房间，请检查数据库权限与集合 boxing_rooms');
-    // 走完整 _onRoomDoc，以便检测到 playing
-    this._onRoomDoc(doc);
-    return {
-      code: this.code,
-      players: this.players.slice(),
-      levelId: this.levelId,
-      status: doc.status || 'lobby'
-    };
   }
 
-  async _pollLobby() {
-    if (!this.code || this._started) return;
+  async _invokeStartGame() {
+    if (!this.server || this._started) return;
+    this._started = true;
+    this.setStatus('正在启动帧同步…');
     try {
-      await this.refreshRoom({ preferCloud: false });
-    } catch (err) {
-      console.warn('[online] 大厅同步失败', err);
+      await gsmCall((opt) => this.server.startGame(opt));
+      this.setStatus('已请求开局，等待 onGameStart…');
+    } catch (e) {
+      this._started = false;
+      this.setStatus(formatWxErr(e, '启动帧同步失败'));
+      throw e;
     }
   }
 
-  _onRoomDoc(doc) {
-    if (!doc) return;
-    if (Array.isArray(doc.players)) {
-      this.players = doc.players;
-      this.playerCount = doc.players.length;
-    }
-    if (doc.levelId) this.levelId = doc.levelId;
-    if (doc.status) this._lastStatus = doc.status;
+  _resetFrameState() {
+    this.frames = [];
+    this.frameStart = false;
+    this.currFrameIndex = 0;
+    this.svrFrameIndex = 0;
+    this.startTime = 0;
+    this.hasSetStart = false;
+    this._lastQueuedFrameId = -1;
+  }
 
-    if (!this._started) {
-      this.onLobby(this._lobbyPayload());
-      const n = this.players.length;
-      if (n >= 2) {
-        this.setStatus(this.isHost
-          ? `已有 ${n} 人 · 可以开始对战`
-          : `已有 ${n} 人 · 等待房主开始`);
-      }
-    }
+  _onGameStart() {
+    if (this._gameStarted || this._startingMatch) return;
+    this._startingMatch = true;
+    // 先清空再收帧，避免 finish 异步期间入队后又被清掉
+    if (!this.reconnecting) this._resetFrameState();
 
-    if (doc.status === 'playing' && !this._started) {
-      this._started = true;
-      this.playerCount = Math.max(this.playerCount, this.players.length);
-      this.onMatchStart({
-        isHost: this.isHost,
-        levelId: this.levelId,
-        playerCount: this.players.length,
+    const finish = () => {
+      if (this._gameStarted) return;
+      this._gameStarted = true;
+      this._startingMatch = false;
+      this._rebuildSeatMap(this.members);
+
+      console.log('[lockstep] onGameStart seats', {
+        clientId: this.clientId,
         slot: this.slot,
-        players: this.players
+        map: this.clientToSlot,
+        members: this.members,
+        reconnecting: this.reconnecting,
+        maxFrameId: this.reconnectMaxFrameId
       });
-      if (this.isHost) this._startHostPump();
-      else this._startGuestPump();
+
+      this.setStatus(this.reconnecting ? '帧同步重连中…' : '帧同步已开始');
+      this.onMatchStart({
+        isHost: this.isOwner,
+        levelId: this.levelId,
+        playerCount: Math.max(2, this.playerCount, this.members.length),
+        slot: this.slot,
+        clientId: this.clientId,
+        clientToSlot: Object.assign({}, this.clientToSlot),
+        players: this.members.map(m => ({
+          slot: m.slot,
+          name: m.name,
+          clientId: m.clientId
+        })),
+        seed: this.netSeed,
+        lockstep: true,
+        reconnecting: this.reconnecting
+      });
+    };
+
+    gsmCall((opt) => this.server.getRoomInfo(opt))
+      .then((info) => {
+        this._applyRoomInfo(info);
+        finish();
+      })
+      .catch(() => finish());
+  }
+
+  /**
+   * 入队服务端帧。文档：补帧时 frameId 可能“倒退”，不得丢弃；
+   * 也不得为控内存 splice 未消费帧（会导致各端模拟分叉）。
+   */
+  _onSyncFrame(res) {
+    const frameId = res.frameId || 0;
+    this.svrFrameIndex = frameId;
+
+    // 仅跳过与队尾完全相同的重复推送，不跳过更小的补帧 frameId
+    if (frameId === this._lastQueuedFrameId && this.frames.length) {
+      return;
     }
 
-    if (!this.isHost && doc.snapshot && this._started) {
-      const game = this.getGame();
-      if (game) this._applyState(game, doc.snapshot);
+    const list = res.actionList || [];
+    const inputs = {};
+    for (let i = 0; i < list.length; i++) {
+      const raw = list[i];
+      if (raw == null || raw === '') continue;
+      try {
+        const a = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        const cid = a.n != null ? a.n : (a.c != null ? a.c : (a.id != null ? a.id : a.clientId));
+        let slot = null;
+        if (cid != null && this.clientToSlot[String(cid)] != null) {
+          slot = this.clientToSlot[String(cid)];
+        } else if (a.s != null) {
+          slot = a.s;
+        }
+        if (slot == null) continue;
+        inputs[slot] = {
+          vx: Number(a.x != null ? a.x : a.vx) || 0,
+          vy: Number(a.y != null ? a.y : a.vy) || 0,
+          punch: !!(a.p != null ? a.p : a.punch)
+        };
+      } catch (_) { /* ignore */ }
+    }
+    this.frames.push({ frameId, inputs });
+    this._lastQueuedFrameId = frameId;
+
+    if (this.frames.length > this.frameJitLength) {
+      this.frameStart = true;
+    }
+    if (!this.hasSetStart) {
+      this.startTime = Date.now() - this.frameInterval;
+      this.hasSetStart = true;
     }
 
-    if (this.isHost && doc.inputs && this._started) {
-      const inputs = doc.inputs || {};
-      Object.keys(inputs).forEach((k) => {
-        const slot = Number(k);
-        if (slot === this.slot) return;
-        this.latestGuestInputs[slot] = inputs[k];
-      });
+    if (this.reconnecting && frameId >= this.reconnectMaxFrameId) {
+      this._finishReconnect();
     }
   }
 
+  /**
+   * 稳态每拍最多 1 帧；仅积压较大时再追 1 帧。
+   * 禁止一次清空队列（会造成本地「顿一下」）。
+   */
+  pollLogicFrames() {
+    if (!this._gameStarted) return [];
+    if (!this.frameStart && !this.reconnecting) return [];
+
+    const out = [];
+
+    if (this.reconnecting) {
+      let n = 0;
+      while (this.frames.length && n < MAX_RECONNECT_FRAMES_PER_TICK) {
+        out.push(this.frames.shift());
+        this.currFrameIndex++;
+        n++;
+      }
+      return out;
+    }
+
+    const nowTick = Date.now() - this.startTime;
+    const preTick = this.currFrameIndex * this.frameInterval;
+
+    // 按 wall-clock 对齐 gameTick：到点且有帧才推进 1 帧
+    if (nowTick - preTick >= this.frameInterval && this.frames.length > 0) {
+      out.push(this.frames.shift());
+      this.currFrameIndex++;
+    }
+
+    // 严重积压才额外追 1 帧（保持视觉匀速）
+    if (
+      out.length < MAX_FRAMES_PER_TICK &&
+      this.frames.length > CATCHUP_THRESHOLD
+    ) {
+      out.push(this.frames.shift());
+      this.currFrameIndex++;
+    }
+
+    return out;
+  }
+
+  /** 仅对局开始后 uploadFrame；按 gameTick 节流，出拳边沿优先上报 */
+  uploadLocalInput(input) {
+    if (!this._gameStarted || !this.server || this.clientId == null) return;
+    const now = Date.now();
+    const vx = (input && input.vx) || 0;
+    const vy = (input && input.vy) || 0;
+    const punch = !!(input && input.punch);
+    const punchEdge = punch && !this._lastPunchSent;
+    if (!punchEdge && now - this._lastUploadAt < this.frameInterval) return;
+
+    this._lastPunchSent = punch;
+    this._lastUploadAt = now;
+
+    const action = JSON.stringify({
+      n: this.clientId,
+      c: this.clientId,
+      s: this.slot,
+      x: Math.round(vx * 100) / 100,
+      y: Math.round(vy * 100) / 100,
+      p: punch ? 1 : 0
+    });
+    try {
+      this.server.uploadFrame({ actionList: [action] });
+    } catch (e) {
+      console.warn('[lockstep] uploadFrame', e);
+    }
+  }
+
+  async createRoom(levelId, displayName) {
+    // 若仍在旧房，先离开，避免脏状态
+    if (this.accessInfo) {
+      try { await this.leaveRoom(); } catch (_) { this.cleanup(false); }
+    } else {
+      this.cleanup(false);
+    }
+    await this._login();
+    this.levelId = levelId || 'plaza';
+    this.netSeed = (Date.now() ^ (Math.random() * 1e9)) >>> 0;
+    this.isOwner = true;
+    this._lastMemberCount = 0;
+    this.setStatus('正在创建房间…');
+
+    const { name, ext } = buildMemberExt(displayName || 'P1');
+
+    let res;
+    try {
+      // startPercent:0 = 一人调 startGame 即可开局（官方说明）
+      res = await gsmCall((opt) => this.server.createRoom(opt), {
+        maxMemberNum: MAX_ONLINE_PLAYERS,
+        startPercent: 0,
+        needUserInfo: false,
+        gameLastTime: 3600,
+        needGameSeed: true,
+        memberExtInfo: ext
+      });
+    } catch (e) {
+      throw new Error(formatWxErr(e, '创建房间失败') + '。请用正式 AppID + 真机预览');
+    }
+
+    const data = (res && res.data) || res || {};
+    this.accessInfo = data.accessInfo || '';
+    this.clientId = data.clientId != null ? data.clientId : data.clientID;
+    if (typeof data.gameSeed === 'number') this.netSeed = data.gameSeed >>> 0;
+    if (!this.accessInfo) throw new Error('创建房间失败：未返回 accessInfo');
+
+    this.isOwner = true;
+    this.shortCode = '';
+    try {
+      this.shortCode = await bindShortCode(this.accessInfo);
+      this.setStatus(`房间码 ${this.shortCode} · 可复制或转发`);
+    } catch (e) {
+      console.warn('[lockstep] shortCode optional fail', e);
+      this.setStatus('短码未生成 · 请用「转发好友」邀请');
+    }
+
+    try {
+      const info = await gsmCall((opt) => this.server.getRoomInfo(opt));
+      this._applyRoomInfo(info);
+    } catch (_) {
+      this.members = [{ clientId: this.clientId, slot: 0, name, isOwner: true }];
+      this.slot = 0;
+      this.playerCount = 1;
+      this._lastMemberCount = 1;
+    }
+    this.onLobby(this._lobbyPayload());
+
+    try {
+      await this._broadcast({
+        type: 'config',
+        levelId: this.levelId,
+        seed: this.netSeed,
+        shortCode: this.shortCode
+      });
+    } catch (_) { /* ignore */ }
+
+    return { code: this.code, accessInfo: this.accessInfo, shortCode: this.shortCode, slot: this.slot };
+  }
+
+  async joinRoom(roomCodeOrAccess, displayName) {
+    if (this.accessInfo) {
+      try { await this.leaveRoom(); } catch (_) { /* ignore */ }
+    }
+    this._started = false;
+    this._gameStarted = false;
+    this._resetFrameState();
+    this.members = [];
+    this.playerCount = 1;
+    this.slot = 0;
+    this.isOwner = false;
+
+    await this._login();
+    const raw = String(roomCodeOrAccess || '').trim();
+    if (!raw) throw new Error('请输入房间码或通过分享进入');
+
+    this.setStatus('正在解析房间信息…');
+    let access = raw;
+    if (isShortCode(raw)) {
+      try {
+        access = await resolveRoomCode(raw);
+        this.shortCode = raw.toUpperCase();
+      } catch (e) {
+        throw new Error((e && e.message) || '短房间码无效');
+      }
+    }
+
+    this.accessInfo = access;
+    this.setStatus('正在加入房间…');
+    const { name, ext } = buildMemberExt(displayName || '玩家');
+
+    let res;
+    try {
+      res = await gsmCall((opt) => this.server.joinRoom(opt), {
+        accessInfo: access,
+        memberExtInfo: ext
+      });
+    } catch (e) {
+      this.accessInfo = '';
+      throw new Error(formatWxErr(e, '加入房间失败') + '。请确认房主仍在大厅');
+    }
+
+    const data = (res && res.data) || res || {};
+    this.clientId = data.clientId != null ? data.clientId : data.clientID;
+    if (data.accessInfo) this.accessInfo = data.accessInfo;
+    this.isOwner = false;
+
+    try {
+      const room = await gsmCall((opt) => this.server.getRoomInfo(opt));
+      this._applyRoomInfo(room);
+    } catch (_) {
+      this.onLobby(this._lobbyPayload());
+    }
+    this.isOwner = false;
+    this.setStatus('已加入 · 等待房主开始');
+    this.onLobby(this._lobbyPayload());
+    return { code: this.code, slot: this.slot, name };
+  }
+
+  /**
+   * 文档 Q1：每个客户端都必须各自调用 startGame 才会进入帧同步。
+   * 对齐 demo：房主 broadcast，全员 onBroadcast → startGame；本端再调一次防广播不回传。
+   */
   async startMatch() {
-    if (!this.isHost) throw new Error('只有房主可以开始');
-    this.setStatus('正在同步房间人数…');
+    if (!this.isOwner) throw new Error('只有房主可以开始');
+    if (this.playerCount < 2) throw new Error('至少需要 2 名玩家');
+    this.setStatus('通知全员开始…');
 
-    let room;
+    // 带关卡/种子，供加入方同步世界
     try {
-      room = await this.refreshRoom({ preferCloud: true });
-    } catch (e) {
-      throw new Error(formatCloudError(e) || '无法同步房间');
-    }
-
-    const count = (room.players || this.players || []).length;
-    if (count < 2) {
-      throw new Error(`当前仅 ${count} 人，请等好友加入后再开始`);
-    }
-
-    this.setStatus('正在开战…');
-    try {
-      const r = await this._call('start', { code: this.code, levelId: this.levelId });
-      if (Array.isArray(r.players)) {
-        this.players = r.players;
-        this.playerCount = r.players.length;
-      }
-      this._onRoomDoc({
-        players: this.players,
+      await this._broadcast({
+        type: 'go',
         levelId: this.levelId,
-        status: 'playing',
-        inputs: {},
-        snapshot: null
+        seed: this.netSeed,
+        shortCode: this.shortCode
       });
     } catch (e) {
-      console.warn('[online] start 云函数失败，尝试直写', e);
-      await ensureCloud();
-      const db = wx.cloud.database();
-      const got = await db.collection(COLLECTION).doc(this.code).get();
-      const doc = normalizeDoc(got);
-      const players = (doc && Array.isArray(doc.players)) ? doc.players : this.players;
-      if (!players || players.length < 2) {
-        throw new Error(`当前仅 ${(players && players.length) || 0} 人，至少需要 2 名玩家`);
-      }
-      this.players = players;
-      this.playerCount = players.length;
-      await db.collection(COLLECTION).doc(this.code).update({
-        data: {
-          status: 'playing',
-          levelId: this.levelId,
-          updatedAt: Date.now(),
-          inputs: {},
-          snapshot: null
-        }
-      });
-      this._onRoomDoc({
-        players: this.players,
-        levelId: this.levelId,
-        status: 'playing',
-        inputs: {},
-        snapshot: null
-      });
+      console.warn('[lockstep] broadcast go fail', e);
     }
+    // demo 纯字符串，确保低版本/解析差异下也能触发 startGame
+    try {
+      await this._broadcast('START');
+    } catch (e2) {
+      console.warn('[lockstep] broadcast START fail', e2);
+    }
+    // 本端 startGame（startPercent:0 时一人即可开帧；仍建议全员都调）
+    await this._invokeStartGame();
   }
 
   async leaveRoom() {
-    const code = this.code;
-    const slot = this.slot;
+    const access = this.accessInfo;
+    const wasOwner = this.isOwner;
+    const wasPlaying = this._gameStarted;
     try {
-      await this._call('leave', { code, slot });
-    } catch (_) {
-      try {
-        await ensureCloud();
-        const db = wx.cloud.database();
-        const got = await db.collection(COLLECTION).doc(code).get();
-        const doc = got.data;
-        if (doc && doc.status === 'lobby') {
-          const players = (doc.players || []).filter(p => p.slot !== slot);
-          // 重排 slot
-          players.forEach((p, i) => { p.slot = i; });
-          if (!players.length || this.isHost) {
-            await db.collection(COLLECTION).doc(code).update({
-              data: { status: 'closed', players: [], updatedAt: Date.now() }
+      if (this.server && access) {
+        if (wasPlaying && this.server.endGame) {
+          try {
+            await gsmCall((opt) => this.server.endGame(opt));
+          } catch (_) {}
+        }
+        if (wasOwner && this.server.ownerLeaveRoom) {
+          try {
+            await gsmCall((opt) => this.server.ownerLeaveRoom(opt), {
+              accessInfo: access,
+              assignToMinPosNum: true
             });
-          } else {
-            await db.collection(COLLECTION).doc(code).update({
-              data: { players, updatedAt: Date.now() }
+          } catch (_) {}
+        } else if (this.server.memberLeaveRoom) {
+          try {
+            await gsmCall((opt) => this.server.memberLeaveRoom(opt), {
+              accessInfo: access
             });
-          }
+          } catch (_) {}
         }
-      } catch (__) { /* ignore */ }
-    }
-    this.cleanup();
-  }
-
-  _snapshot(game) {
-    return {
-      type: 'state',
-      entities: game.entities.map(e => ({
-        x: Math.round(e.x * 10) / 10,
-        y: Math.round(e.y * 10) / 10,
-        vx: Math.round((e.vx || 0) * 100) / 100,
-        vy: Math.round((e.vy || 0) * 100) / 100,
-        state: e.state,
-        facing: e.facing,
-        animFrame: e.animFrame | 0,
-        exposedTimer: e.exposedTimer || 0,
-        penalty: e.penalty || 0,
-        meta: e.meta || null
-      })),
-      scores: game.scores,
-      round: game.round,
-      gameState: game.state,
-      winnerIdx: game.winner ? game.winner.playerIdx : null,
-      playerCount: game.playerCount,
-      t: Date.now()
-    };
-  }
-
-  _applyState(game, data) {
-    if (!data || !data.entities) return;
-    game._lastNetSnapAt = Date.now();
-
-    const needRebuild =
-      data.entities.length !== game.entities.length ||
-      (typeof data.round === 'number' && data.round !== game.round && data.gameState === 'playing') ||
-      (typeof data.playerCount === 'number' && data.playerCount !== game.playerCount);
-
-    if (needRebuild) {
-      if (typeof data.round === 'number') game.round = data.round;
-      if (typeof data.playerCount === 'number') game.playerCount = data.playerCount;
-      game.levelId = this.levelId;
-      game.level = createLevel(this.levelId);
-      game.map = new GameMap(game.level);
-      game.renderer.resize(game.layout.screenW, game.layout.screenH);
-      game.renderer.bake(game.map, game.level);
-      game.initRound();
-    }
-
-    const n = Math.min(data.entities.length, game.entities.length);
-    for (let i = 0; i < n; i++) {
-      const ed = data.entities[i];
-      const e = game.entities[i];
-      e.x = ed.x;
-      e.y = ed.y;
-      e.vx = ed.vx;
-      e.vy = ed.vy;
-      e.state = ed.state;
-      e.facing = ed.facing;
-      if (ed.animFrame != null) e.animFrame = ed.animFrame;
-      e.exposedTimer = ed.exposedTimer || 0;
-      if (ed.meta) e.meta = ed.meta;
-      if (typeof ed.penalty === 'number') e.penalty = ed.penalty;
-    }
-
-    if (data.scores) game.scores = data.scores.slice();
-    if (typeof data.round === 'number') game.round = data.round;
-
-    if (data.gameState === 'ended' || data.gameState === 'final') {
-      game.state = data.gameState;
-      if (data.winnerIdx != null && game.players[data.winnerIdx]) {
-        game.winner = game.players[data.winnerIdx];
-        game.ui.showBanner(`${game.winner.name} 获胜!`, game.winner.color);
-      } else if (data.gameState === 'ended') {
-        game.ui.showBanner('平局!', '#fff');
       }
-      game.ui.screen = data.gameState;
-    } else if (data.gameState === 'playing') {
-      game.state = 'playing';
-      game.ui.setPlaying();
-      game.ui.hideBanner();
+    } catch (_) { /* ignore */ }
+    this.cleanup(true);
+  }
+
+  cleanup(resetLogin) {
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
     }
-
-    game.updateHUD();
-    game.updateRoundInfo();
-  }
-
-  async _safeSet(docId, data) {
-    const db = wx.cloud.database();
-    try {
-      await db.collection(COLLECTION).doc(docId).set({ data });
-    } catch (e) {
-      // 部分环境 set 需先存在，再尝试 update
-      try {
-        await db.collection(COLLECTION).doc(docId).update({ data });
-      } catch (e2) {
-        throw e2;
-      }
-    }
-  }
-
-  async _safeGet(docId) {
-    const db = wx.cloud.database();
-    try {
-      const got = await db.collection(COLLECTION).doc(docId).get();
-      return normalizeDoc(got);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  _startHostPump() {
-    this._stopPumps();
-    let writing = false;
-    this._hostTimer = setInterval(async () => {
-      if (writing) return;
-      const game = this.getGame();
-      if (!game || !this.code || game.state === 'menu') return;
-      writing = true;
-      try {
-        // 分文档读取各 Guest 输入，避免与 snapshot 互相覆盖
-        const count = game.playerCount || this.players.length || 1;
-        for (let slot = 1; slot < count; slot++) {
-          const doc = await this._safeGet(inputDocId(this.code, slot));
-          if (doc && (doc.vx != null || doc.vy != null || doc.punch != null)) {
-            this.latestGuestInputs[slot] = {
-              vx: doc.vx || 0,
-              vy: doc.vy || 0,
-              punch: !!doc.punch
-            };
-          }
-        }
-        await this._safeSet(snapDocId(this.code), {
-          snapshot: this._snapshot(game),
-          updatedAt: Date.now()
-        });
-      } catch (err) {
-        console.warn('[online] host 同步失败', err);
-      } finally {
-        writing = false;
-      }
-    }, HOST_PUSH_MS);
-  }
-
-  _startGuestPump() {
-    this._stopPumps();
-    let busy = false;
-    this._guestTimer = setInterval(async () => {
-      if (busy) return;
-      const game = this.getGame();
-      if (!game || !this.code) return;
-      busy = true;
-      try {
-        const snapDoc = await this._safeGet(snapDocId(this.code));
-        if (snapDoc && snapDoc.snapshot) {
-          this._applyState(game, snapDoc.snapshot);
-        }
-
-        if (game.input && (game.state === 'playing' || game.state === 'ended')) {
-          const input = game.input.getNetworkInput
-            ? game.input.getNetworkInput()
-            : game.input.getVector(0);
-          await this._safeSet(inputDocId(this.code, this.slot), {
-            vx: input.vx || 0,
-            vy: input.vy || 0,
-            punch: !!input.punch,
-            slot: this.slot,
-            updatedAt: Date.now()
-          });
-        }
-      } catch (err) {
-        console.warn('[online] guest 同步失败', err);
-      } finally {
-        busy = false;
-      }
-    }, GUEST_PUSH_MS);
-  }
-
-  _stopPumps() {
-    if (this._hostTimer) {
-      clearInterval(this._hostTimer);
-      this._hostTimer = null;
-    }
-    if (this._guestTimer) {
-      clearInterval(this._guestTimer);
-      this._guestTimer = null;
-    }
-  }
-
-  cleanup() {
-    this._stopPumps();
-    this._stopLobbyWatch();
-    this._watchers.forEach((w) => {
-      try { w.close(); } catch (_) {}
-    });
-    this._watchers = [];
-    this.latestGuestInputs = {};
-    this._punchLatch = {};
     this._started = false;
-    this.code = '';
-    this.players = [];
+    this._gameStarted = false;
+    this._startingMatch = false;
+    this.accessInfo = '';
+    this.shortCode = '';
+    this.members = [];
+    this.playerCount = 1;
+    this.slot = 0;
+    this.clientId = null;
+    this.isOwner = false;
+    this._lastMemberCount = 0;
+    this.clientToSlot = {};
+    this.reconnecting = false;
+    this.reconnectMaxFrameId = 0;
+    this.isLogout = false;
+    this.isDisconnect = false;
+    this._resetFrameState();
+    this._lastUploadAt = 0;
+    this._lastUploadKey = '';
+    this._lastPunchSent = false;
+    if (resetLogin) this.loggedIn = false;
   }
 }
 
-module.exports = {
-  OnlineNetwork,
-  COLLECTION,
-  genCode
-};
+module.exports = { OnlineNetwork, FRAME_INTERVAL, LOCKSTEP_DT };

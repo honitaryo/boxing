@@ -10,6 +10,7 @@ class InputManager {
     this.stick = { active: false, id: null, dx: 0, dy: 0 };
     this.punchHeld = false;
     this._punchEdge = false;
+    this._punchSendHold = 0;
     this.enabled = false;
     this.touchUI = {};
     this.updateLayout(layout);
@@ -130,11 +131,27 @@ class InputManager {
     return { vx, vy, punch: this.punchHeld };
   }
 
-  /** 联网上报：读取摇杆并消耗出拳边沿 */
+  /** 本地出拳边沿（仅消费一次，供画面反馈） */
+  consumePunchEdge() {
+    if (!this._punchEdge) return false;
+    this._punchEdge = false;
+    // 联网时多报几拍，避免云函数间隔丢拳
+    this._punchSendHold = 10;
+    return true;
+  }
+
+  /** 联网上报：摇杆 + 短时出拳标记（配合约 50ms 上传节流） */
   getNetworkInput() {
     const v = this.peekVector(0);
-    const punch = this._punchEdge;
-    this._punchEdge = false;
+    let punch = false;
+    if (this._punchEdge) {
+      this._punchEdge = false;
+      this._punchSendHold = 3;
+    }
+    if (this._punchSendHold > 0) {
+      punch = true;
+      this._punchSendHold--;
+    }
     return { vx: v.vx, vy: v.vy, punch };
   }
 
@@ -142,7 +159,10 @@ class InputManager {
     if (pidx !== 0) return { vx: 0, vy: 0, punch: false };
     const v = this.peekVector(0);
     const punch = this._punchEdge;
-    this._punchEdge = false;
+    if (punch) {
+      this._punchEdge = false;
+      this._punchSendHold = 0;
+    }
     return { vx: v.vx, vy: v.vy, punch };
   }
 

@@ -2,25 +2,43 @@
 
 网页版玩法移植为微信小游戏，支持 **单人** 与 **线上联机（最多 4 人）**。
 
+联机采用微信官方方案：**[房间服务](https://developers.weixin.qq.com/minigame/dev/guide/open-ability/roomservice.html) + [帧同步](https://developers.weixin.qq.com/minigame/dev/guide/open-ability/lock-step.html)**（`wx.getGameServerManager`）。
+
+流程：`login` → `createRoom`/`joinRoom`（`accessInfo`）→ 广播 START → **全员** `startGame` → `onSyncFrame` 按 `gameTick:33` 本地推进。断线：`onLogout`→`login`，对局中 `onDisconnect`→`reconnect`（`maxFrameId` 补帧，不丢帧）。
+
 ## 打开方式
 
 1. 安装 [微信开发者工具](https://developers.weixin.qq.com/miniprogram/dev/devtools/download.html)
 2. 选择「小游戏」→ 导入本目录 `wechatgame`
-3. 使用正式 AppID（云开发需非游客）
+3. 使用正式 AppID（游客模式无法使用游戏服务）
 4. 编译预览（建议横屏）
 
-## 开通线上联机（必做）
+## 开通联机（必做）
 
-1. 开发者工具顶部打开 **云开发**，创建/选择环境（刚开通请等待约 **10 分钟**）  
-2. 把环境 ID 填进 `js/config.js` 的 `CLOUD_ENV`（控制台左上角 / 设置里可复制）  
-3. 数据库新建集合：**`boxing_rooms`**  
-   - 权限（开发阶段）：**所有用户可读写**  
-   - 联机时会自动写入同集合下的 `snap_房间码`、`in_房间码_座位` 文档（无需手动建）  
-4. 右键 `cloudfunctions/boxingOnline` → **上传并部署：云端安装依赖**  
-5. 重新编译小游戏后再点「创建房间」  
+1. 登录 [微信公众平台](https://mp.weixin.qq.com/) → 小游戏后台  
+2. 开通 **游戏服务 / 帧同步**（具体入口以当前后台为准）  
+3. 确认基础库版本足够新（需支持 `wx.getGameServerManager`）  
+4. `game.json` 已配置 `lockStepOptions`（`gameTick: 66` 等），一般无需改  
+5. **用真机预览**（部分模拟器对游戏服务支持不完整）  
+6. 重新编译后联机  
 
-若仍失败，弹窗会显示具体原因（常见：未部署云函数、未建集合、环境 ID 填错、权限不足）。  
-也可在调试器 Console 查看 `[createRoom]` / `[online]` 日志。
+若创建房间失败，弹窗会带上微信返回的 `errMsg` / `errCode`。常见原因：
+
+- 后台未开通「游戏服务」  
+- 游客 / 测试号 AppID  
+- 模拟器不支持房间服务  
+- 上次对局未正常退出（可重启小游戏再试）  
+
+## 短房间码（必做，否则仍是长串且好友加不进）
+
+1. 云开发控制台新建集合 **`boxing_room_codes`**（没有的话也会尝试写到 `boxing_rooms`）  
+2. 权限（开发阶段）：**所有用户可读写**  
+3. 右键 `cloudfunctions/boxingOnline` → **上传并部署：云端安装依赖**（短码靠云函数写入，必须部署最新版）  
+4. 重新编译后创建房间，大厅应显示类似 **`AB3K7P`** 的 6 位码  
+
+好友「加入房间」时只输入这 6 位短码。若仍闪一下退回，弹窗里会有具体失败原因。
+
+> 剪贴板若复制失败，用大厅「转发好友」即可。
 
 ## 操作
 
@@ -28,15 +46,16 @@
 - **右下「拳」**：出拳  
 - **单人**：选关后点「单人」  
 - **联机**：  
-  - 房主选关 →「创建房间」→ 复制房间码发给好友  
-  - 好友点「加入房间」输入房间码  
+  - 房主选关 →「创建房间」→ 得到 **6 位短码** → 复制或转发给好友  
+  - 好友点「加入房间」输入 6 位短码  
   - 满 2～4 人后，房主点「开始对战」  
+  - 全员都会调用 `startGame`，服务端开帧后进入对局  
 
 ## 联机规则
 
-- Host（房主）权威模拟，其他玩家上报操作  
+- **帧同步（lock-step）**：服务端定时下发帧，各端用同一份输入本地推进，保证一致  
 - 多人互相对抗：最后存活者赢得回合（最多 5 回合）  
-- 关卡以房主开局时选择为准  
+- 关卡与随机种子由房主开局时广播，全员一致  
 
 ## 单人规则
 
@@ -49,14 +68,12 @@
 ```
 wechatgame/
   game.js / game.json / project.config.json
-  cloudfunctions/boxingOnline/   联机房间云函数
   js/
-    net/online.js   联机同步
-    cloud.js        云开发初始化
+    net/online.js   GameServerManager 房间 + 帧同步
     ui.js / game.js / input.js / ...
 ```
 
 ## 说明
 
 - 场景为程序化像素精灵，无需额外图片资源  
-- 联机依赖微信云开发数据库读写配额；延迟约 100ms 量级，适合本玩法  
+- 帧间隔由 `lockStepOptions.gameTick` 控制（默认约 15 FPS 逻辑帧）  

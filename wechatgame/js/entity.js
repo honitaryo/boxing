@@ -4,6 +4,10 @@ class Entity {
   constructor(x, y, type) {
     this.x = x;
     this.y = y;
+    this.prevX = x;
+    this.prevY = y;
+    this.drawX = x;
+    this.drawY = y;
     this.type = type;
     this.vx = 0;
     this.vy = 0;
@@ -21,40 +25,55 @@ class Entity {
     this.meta = {};
   }
 
-  update() {
-    if (this.exposedTimer > 0) this.exposedTimer--;
+  /** 逻辑帧推进前快照，供渲染插值 */
+  savePrev() {
+    this.prevX = this.x;
+    this.prevY = this.y;
+  }
+
+  /** alpha∈[0,1]，在逻辑帧之间平滑显示位置 */
+  syncDraw(alpha) {
+    const a = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
+    this.drawX = this.prevX + (this.x - this.prevX) * a;
+    this.drawY = this.prevY + (this.y - this.prevY) * a;
+  }
+
+  /**
+   * @param {number} dt 相对「单人一帧」的时间倍率；联机约 2（33ms vs 16.7ms）
+   */
+  update(dt = 1) {
+    if (this.exposedTimer > 0) this.exposedTimer = Math.max(0, this.exposedTimer - dt);
 
     if (this.state === 'ko') {
-      // NPC 倒地后本回合不再起身行动
       if (this.type === 'ai') return;
-      this.koTimer--;
+      this.koTimer -= dt;
       if (this.koTimer <= 0) this.respawn();
       return;
     }
 
     if (this.state === 'stun') {
-      this.stunTimer--;
-      this.vx *= 0.9;
-      this.vy *= 0.9;
+      this.stunTimer -= dt;
+      this.vx *= Math.pow(0.9, dt);
+      this.vy *= Math.pow(0.9, dt);
       if (this.stunTimer <= 0) this.state = 'idle';
     }
 
     if (this.state === 'punch') {
-      this.stateTimer--;
+      this.stateTimer -= dt;
       if (this.stateTimer <= 0) this.state = 'idle';
     }
 
-    if (this.punchCooldown > 0) this.punchCooldown--;
+    if (this.punchCooldown > 0) this.punchCooldown = Math.max(0, this.punchCooldown - dt);
 
     if (this.state !== 'punch' && this.state !== 'stun') {
-      this.x += this.vx;
-      this.y += this.vy;
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
       this.x = Math.max(20, Math.min(WORLD_W - 20, this.x));
       this.y = Math.max(20, Math.min(WORLD_H - 20, this.y));
 
       if (Math.abs(this.vx) > 0.1 || Math.abs(this.vy) > 0.1) {
         this.facing = this.vx >= 0 ? 1 : -1;
-        this.animTimer++;
+        this.animTimer += dt;
         if (this.animTimer > 8) {
           this.animFrame = (this.animFrame + 1) % 4;
           this.animTimer = 0;
@@ -102,6 +121,10 @@ class Entity {
   respawn() {
     this.x = 100 + Math.random() * 1400;
     this.y = 100 + Math.random() * 1000;
+    this.prevX = this.x;
+    this.prevY = this.y;
+    this.drawX = this.x;
+    this.drawY = this.y;
     this.state = 'idle';
     this.vx = 0;
     this.vy = 0;
