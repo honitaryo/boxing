@@ -414,11 +414,12 @@ class HD2DRenderer {
       const e = all[i];
       const dx = e.drawX != null ? e.drawX : e.x;
       const dy = e.drawY != null ? e.drawY : e.y;
+      const facing = e.drawFacing != null ? e.drawFacing : e.facing;
       ctx.save();
       ctx.translate(dx, dy);
       ctx.scale(entKX, entKY);
       ctx.translate(-dx, -dy);
-      this.drawRobot(ctx, dx, dy, e.facing, e.animFrame, e.state,
+      this.drawRobot(ctx, dx, dy, facing, e.animFrame, e.state,
         e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed);
       if (e.isLocal) this.drawLocalMarker(ctx, dx, dy);
       ctx.restore();

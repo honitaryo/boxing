@@ -20,8 +20,8 @@ const FRAME_INTERVAL = 33;
 const LOCAL_FRAME_MS = 1000 / 60;
 /** 联机每逻辑帧相对单人一帧的时间倍率（≈1.98） */
 const LOCKSTEP_DT = FRAME_INTERVAL / LOCAL_FRAME_MS;
-/** 抖动缓冲：2 帧约 66ms，兼顾流畅与延迟 */
-const FRAME_JITTER = 2;
+/** 抖动缓冲：1 帧≈33ms，更接近单机跟手（过低会更容易抖） */
+const FRAME_JITTER = 1;
 /** 非重连时单次 rAF 最多推进逻辑帧；稳态保持 1，仅严重积压时追 1 帧 */
 const MAX_FRAMES_PER_TICK = 2;
 /** 重连补帧时单次上限 */
@@ -894,4 +894,4 @@ class OnlineNetwork {
   }
 }
 
-module.exports = { OnlineNetwork, FRAME_INTERVAL, LOCKSTEP_DT };
+module.exports = { OnlineNetwork, FRAME_INTERVAL, LOCKSTEP_DT, LOCAL_FRAME_MS };

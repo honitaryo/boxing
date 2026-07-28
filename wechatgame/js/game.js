@@ -7,7 +7,7 @@ const { HD2DRenderer } = require('./renderer');
 const { createLevel } = require('./levels/registry');
 const { createOffscreenCanvas, raf, cancelRaf } = require('./platform');
 const { UI } = require('./ui');
-const { OnlineNetwork, FRAME_INTERVAL, LOCKSTEP_DT } = require('./net/online');
+const { OnlineNetwork, FRAME_INTERVAL, LOCKSTEP_DT, LOCAL_FRAME_MS } = require('./net/online');
 const { mulberry32 } = require('./utils');
 
 class Game {
@@ -753,6 +753,69 @@ class Game {
     m.drawImage(this.buffer, 0, 0);
   }
 
+  /**
+   * 联机画面：他人插值/短外推；本地角色按摇杆即时预测（只影响绘制，不改权威状态）
+   * 这是相对单机仍「顿」的主因——原先要等服务端帧回来自己才会动。
+   */
+  _updateLockstepVisuals() {
+    const elapsed = this._logicAt ? (Date.now() - this._logicAt) : 0;
+    const alpha = elapsed / FRAME_INTERVAL;
+    const local = this.players[this.mySlot];
+
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
+      if (e === local) continue;
+
+      if (alpha <= 1) {
+        e.syncDraw(alpha);
+      } else {
+        // 等帧时短暂外推，避免他人突然定住
+        const t = Math.min(0.5, alpha - 1);
+        e.drawX = e.x + e.vx * LOCKSTEP_DT * t;
+        e.drawY = e.y + e.vy * LOCKSTEP_DT * t;
+      }
+    }
+
+    if (local) this._predictLocalDraw(local, elapsed);
+  }
+
+  _predictLocalDraw(p, elapsedMs) {
+    if (p.state === 'ko') {
+      p.drawX = p.x;
+      p.drawY = p.y;
+      return;
+    }
+    if (p.state === 'stun' || p.state === 'punch') {
+      p.syncDraw(Math.max(0, Math.min(1, elapsedMs / FRAME_INTERVAL)));
+      return;
+    }
+
+    let input = this.input.peekVector(0);
+    input = this.level.filterPlayerInput(p, input, this) || input;
+    const steps = elapsedMs / LOCAL_FRAME_MS;
+
+    let x = p.x + (input.vx || 0) * PLAYER_SPEED * steps;
+    let y = p.y + (input.vy || 0) * PLAYER_SPEED * steps;
+    x = Math.max(20, Math.min(WORLD_W - 20, x));
+    y = Math.max(20, Math.min(WORLD_H - 20, y));
+
+    const ox = p.x;
+    const oy = p.y;
+    p.x = x;
+    p.y = y;
+    this.map.resolveCollision(p, 12);
+    p.drawX = p.x;
+    p.drawY = p.y;
+    p.x = ox;
+    p.y = oy;
+    // 只改绘制朝向，不碰权威 facing（避免影响判定）
+    if (Math.abs(input.vx) > 0.12) {
+      p.drawFacing = input.vx >= 0 ? 1 : -1;
+    } else {
+      p.drawFacing = p.facing;
+    }
+  }
+
   gameLoop() {
     if (this.state === 'menu' || this.state === 'lobby') {
       this.render();
@@ -763,19 +826,13 @@ class Game {
         for (let i = 0; i < frames.length; i++) {
           this.stepNetworkFrame(frames[i].frameId, frames[i].inputs);
         }
-        // 逻辑帧之间按时间插值，消除 30Hz「一顿一顿」
-        const elapsed = this._logicAt ? (Date.now() - this._logicAt) : FRAME_INTERVAL;
-        this._interpAlpha = Math.max(0, Math.min(1, elapsed / FRAME_INTERVAL));
-        for (let i = 0; i < this.entities.length; i++) {
-          this.entities[i].syncDraw(this._interpAlpha);
-        }
+        this._updateLockstepVisuals();
       }
       if (!(this.network && this.network.isReconnecting)) {
         this.render();
       }
     } else {
       this.update();
-      // 单人：绘制坐标=逻辑坐标
       for (let i = 0; i < this.entities.length; i++) {
         const e = this.entities[i];
         e.drawX = e.x;
