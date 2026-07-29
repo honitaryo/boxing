@@ -8,7 +8,13 @@ const { createLevel } = require('./levels/registry');
 const { createOffscreenCanvas, raf, cancelRaf } = require('./platform');
 const { UI } = require('./ui');
 const { OnlineNetwork, FRAME_INTERVAL, LOCKSTEP_DT, LOCAL_FRAME_MS } = require('./net/online');
-const { mulberry32 } = require('./utils');
+const { mulberry32, SeedRng } = require('./utils');
+
+/** 联机回合结束展示时长（按逻辑帧，约 2.8s） */
+const LOCKSTEP_END_FRAMES = Math.max(1, Math.round(2800 / FRAME_INTERVAL));
+const IDLE_INPUT = { vx: 0, vy: 0, punch: false };
+/** 联机 NPC 数量：过多会导致每逻辑帧碰撞/AI 尖峰卡顿 */
+const ONLINE_AI_COUNT = 12;
 
 class Game {
   constructor(layout) {
@@ -62,6 +68,11 @@ class Game {
     this.frameId = 0;
     this._logicAt = 0;
     this._interpAlpha = 1;
+    this._handlingAbort = false;
+    this._seedRng = new SeedRng(0);
+    this._aiRng = new SeedRng(0);
+    this._punchPos = { x: 0, y: 0 };
+    this._idleUpload = { vx: 0, vy: 0, punch: false };
 
     this._bindUITouch();
   }
@@ -99,46 +110,71 @@ class Game {
         }
       },
       onMatchStart: (info) => this._onMatchStart(info),
+      onMatchAbort: (info) => this._onMatchAbort(info),
       getGame: () => this
     });
     return this.network;
   }
 
   _onMatchStart(info) {
-    this.networkMode = true;
-    this.lockstep = !!info.lockstep;
-    this.isHost = !!info.isHost;
-    this.mySlot = info.slot != null ? info.slot : 0;
-    this.myClientId = info.clientId;
-    this.playerCount = Math.max(2, info.playerCount || 2);
-    this.levelId = info.levelId || this.ui.selectedLevelId;
-    this._netSynced = true;
-    this.netSeed = (info.seed != null ? info.seed : Date.now()) >>> 0;
-    this.frameId = 0;
-    this._hudTick = 0;
-
-    (info.players || []).forEach((p) => {
-      if (p.slot != null && this.input.players[p.slot]) {
-        this.input.players[p.slot].name = p.name || this.input.players[p.slot].name;
+    try {
+      this.networkMode = true;
+      this.lockstep = !!info.lockstep;
+      this.isHost = !!info.isHost;
+      this.mySlot = info.slot != null ? info.slot : 0;
+      this.myClientId = info.clientId;
+      this.playerCount = Math.max(2, info.playerCount || 2);
+      this.levelId = info.levelId || this.ui.selectedLevelId;
+      this._netSynced = true;
+      if (info.seed == null || info.seed === '') {
+        console.warn('[game] match start missing seed, fallback');
       }
-    });
+      this.netSeed = (info.seed != null ? info.seed : Date.now()) >>> 0;
+      this.frameId = 0;
+      this.roundSimFrame = 0;
+      this._roundBaseFrame = null;
+      this._nextRoundAtFrame = null;
+      this._simTick = 0;
+      this._hudTick = 0;
 
-    console.log('[game] match start', { mySlot: this.mySlot, playerCount: this.playerCount, seed: this.netSeed });
+      (info.players || []).forEach((p) => {
+        if (p.slot != null && this.input.players[p.slot]) {
+          this.input.players[p.slot].name = p.name || this.input.players[p.slot].name;
+        }
+      });
 
-    this.round = 1;
-    this.scores = [0, 0, 0, 0];
-    this._buildWorld(this.netSeed);
-    // 标记「我」的角色，方便辨认
-    if (this.players[this.mySlot]) {
-      this.players[this.mySlot].isLocal = true;
+      console.log('[game] match start', {
+        mySlot: this.mySlot,
+        playerCount: this.playerCount,
+        seed: this.netSeed,
+        levelId: this.levelId
+      });
+
+      this.round = 1;
+      this.scores = [0, 0, 0, 0];
+      this._buildWorld(this.netSeed);
+      if (this.players[this.mySlot]) {
+        this.players[this.mySlot].isLocal = true;
+      }
+      this.state = 'playing';
+      this.input.enabled = true;
+      this.ui.setPlaying({ isHost: !!this.isHost });
+      this.ui.hideBanner();
+      this.ui.setHint(`帧同步 · 你是 P${this.mySlot + 1}`);
+      this.updateHUD();
+      this._ensureLoop();
+    } catch (e) {
+      console.error('[game] _onMatchStart failed', e);
+      this.state = 'lobby';
+      this.input.enabled = false;
+      this.ui.setNetStatus('进入对局失败：' + ((e && e.message) || e));
+      if (this.network) {
+        this.network._gameStarted = false;
+        this.network._enteringMatch = false;
+        this.network._started = false;
+      }
+      throw e;
     }
-    this.state = 'playing';
-    this.input.enabled = true;
-    this.ui.setPlaying();
-    this.ui.hideBanner();
-    this.ui.setHint(`帧同步 · 你是 P${this.mySlot + 1}`);
-    this.updateHUD();
-    this._ensureLoop();
   }
 
   /** 用同一随机种子构建地图 + 刷怪，保证帧同步各端一致 */
@@ -151,7 +187,7 @@ class Game {
       this.map = new GameMap(this.level);
       this.renderer.resize(this.layout.screenW, this.layout.screenH, this.layout.dpr || 1);
       this.renderer.bake(this.map, this.level);
-      this.initRound(); // 继续用当前（可能已注入）的 Math.random
+      this.initRound(useSeed ? (seed >>> 0) : undefined);
     } finally {
       if (useSeed) Math.random = origRandom;
     }
@@ -183,14 +219,93 @@ class Game {
         else if (hit.id === 'copy' || hit.id === 'copy_btn') this._copyRoomCode();
         else if (hit.id === 'share') this._shareRoomCode();
         else if (hit.id === 'leave') this._leaveOnline();
+      } else if (hit.id === 'abort') {
+        this._confirmAbortMatch();
       } else if (hit.id === 'menu') {
-        if (this.state === 'final') {
+        if (!this.networkMode || this.state === 'final') {
           this.returnToMenu();
         } else {
-          this.showToast('当前游戏中不可退出');
+          this.showToast('联机对局中请由房主终止');
         }
       }
     });
+  }
+
+  _confirmAbortMatch() {
+    if (!this.networkMode || !this.isHost || this._handlingAbort) return;
+    if (typeof wx === 'undefined' || !wx.showModal) {
+      this._abortOnlineMatch();
+      return;
+    }
+    wx.showModal({
+      title: '终止游戏',
+      content: '将强制结束本局，其他玩家会收到通知并返回菜单。确定吗？',
+      confirmText: '终止',
+      confirmColor: '#e94560',
+      cancelText: '取消',
+      success: (r) => {
+        if (r.confirm) this._abortOnlineMatch();
+      }
+    });
+  }
+
+  async _abortOnlineMatch() {
+    if (!this.networkMode || !this.isHost || this._handlingAbort) return;
+    if (!this.network) return;
+    try {
+      await this.network.abortMatch('房主已强制终止本局');
+    } catch (err) {
+      console.warn('[abortMatch]', err);
+      const msg = (err && (err.errMsg || err.message)) || '终止失败';
+      if (wx.showToast) wx.showToast({ title: String(msg).slice(0, 20), icon: 'none' });
+      // 本端仍尽量退出，避免卡在对局
+      if (!this._handlingAbort) {
+        this._onMatchAbort({ reason: '已终止游戏' });
+      }
+    }
+  }
+
+  _onMatchAbort(info) {
+    if (this._handlingAbort) return;
+    if (this.state === 'menu' || this.state === 'lobby') return;
+    this._handlingAbort = true;
+    this._nextRoundAtFrame = null;
+    this.lockstep = false;
+    this.input.enabled = false;
+    if (this._endTimer) {
+      clearTimeout(this._endTimer);
+      this._endTimer = null;
+    }
+    if (this._toastTimer) {
+      clearTimeout(this._toastTimer);
+      this._toastTimer = null;
+    }
+
+    const reason = (info && info.reason) || '房主已终止游戏';
+    const isHostSelf = !!this.isHost;
+    const title = isHostSelf ? '已终止游戏' : '对局已终止';
+    const content = isHostSelf
+      ? '本局已强制结束，其他玩家已收到通知。'
+      : reason;
+
+    const finish = () => {
+      this.returnToMenu().finally(() => {
+        this._handlingAbort = false;
+      });
+    };
+
+    if (typeof wx !== 'undefined' && wx.showModal) {
+      wx.showModal({
+        title,
+        content,
+        showCancel: false,
+        confirmText: '返回菜单',
+        success: () => finish(),
+        fail: () => finish()
+      });
+    } else {
+      finish();
+    }
   }
 
   async _createOnlineRoom() {
@@ -415,6 +530,7 @@ class Game {
     this.networkMode = false;
     this.lockstep = false;
     this.isHost = false;
+    this._handlingAbort = false;
     this.state = 'menu';
     this.ui.setMenu();
   }
@@ -423,6 +539,7 @@ class Game {
     this.networkMode = false;
     this.lockstep = false;
     this.isHost = false;
+    this._handlingAbort = false;
     this.mySlot = 0;
     if (this.network) {
       this.network.cleanup(true);
@@ -461,7 +578,7 @@ class Game {
     try {
       // 联机 NPC 数量（两边种子下必须一致）
       const baseAi = this.level.aiCount || 28;
-      const aiCount = this.networkMode ? Math.min(20, baseAi) : baseAi;
+      const aiCount = this.networkMode ? Math.min(ONLINE_AI_COUNT, baseAi) : baseAi;
       for (let i = 0; i < aiCount; i++) {
         let x, y;
         do {
@@ -516,16 +633,31 @@ class Game {
    * dt≈2：把 33ms 逻辑帧对齐到单人 ~60fps 的位移/冷却手感
    */
   stepNetworkFrame(frameId, inputsBySlot) {
-    if (this.state !== 'playing' || !this.lockstep) return;
+    if (!this.lockstep) return;
     this.frameId = frameId;
+
+    // 回合结束等待：两端继续按同一 frameId 推进倒计时，禁止用本地 setTimeout
+    if (this.state === 'ended' && this._nextRoundAtFrame != null) {
+      if (frameId >= this._nextRoundAtFrame) {
+        this._beginNextRoundLockstep(frameId);
+        // 新回合从本帧起正常模拟
+      } else {
+        return;
+      }
+    }
+
+    if (this.state !== 'playing') return;
+
+    if (this._roundBaseFrame == null) this._roundBaseFrame = frameId;
+    this.roundSimFrame = Math.max(0, frameId - this._roundBaseFrame);
 
     for (let i = 0; i < this.entities.length; i++) {
       this.entities[i].savePrev();
     }
 
-    const rng = mulberry32(((this.netSeed >>> 0) ^ (frameId * 2654435761)) >>> 0);
+    this._seedRng.reseed(((this.netSeed >>> 0) ^ (frameId * 2654435761)) >>> 0);
     const origRandom = Math.random;
-    Math.random = rng;
+    Math.random = this._seedRng.next;
     try {
       this._simulateFrame(inputsBySlot || {}, LOCKSTEP_DT);
     } finally {
@@ -550,7 +682,8 @@ class Game {
         continue;
       }
 
-      let input = inputsBySlot[p.playerIdx] || { vx: 0, vy: 0, punch: false };
+      let raw = inputsBySlot[p.playerIdx];
+      let input = (raw && raw._live) ? raw : IDLE_INPUT;
       input = this.level.filterPlayerInput(p, input, this) || input;
       p.vx = (input.vx || 0) * PLAYER_SPEED;
       p.vy = (input.vy || 0) * PLAYER_SPEED;
@@ -564,7 +697,15 @@ class Game {
 
     for (let i = 0; i < this.aiControllers.length; i++) {
       const ai = this.entities[i];
-      const punched = this.aiControllers[i].update(this.players, dt);
+      let rnd = Math.random;
+      if (this.networkMode && this.lockstep) {
+        const tick = this.frameId || 0;
+        this._aiRng.reseed(
+          ((this.netSeed >>> 0) ^ (tick * 2654435761) ^ ((i + 1) * 374761393)) >>> 0
+        );
+        rnd = this._aiRng.next;
+      }
+      const punched = this.aiControllers[i].update(this.players, dt, rnd);
       ai.update(dt);
       this.map.resolveCollision(ai, 10);
       if (punched) {
@@ -628,11 +769,24 @@ class Game {
     this._simulateFrame({ 0: input0 });
   }
 
+  /** 联机确定性随机：同一 frame / 实体 / salt 两端一致 */
+  _lockstepRnd(entity, salt) {
+    let idx = 0;
+    for (let i = 0; i < this.entities.length; i++) {
+      if (this.entities[i] === entity) { idx = i + 1; break; }
+    }
+    this._aiRng.reseed(
+      ((this.netSeed >>> 0) ^ ((this.frameId | 0) * 2654435761) ^ (idx * 374761393) ^ ((salt | 0) * 668265263)) >>> 0
+    );
+    return this._aiRng.next;
+  }
+
   checkPunchHit(attacker) {
-    const punchPos = attacker.getPunchPos();
+    const punchPos = attacker.getPunchPos(this._punchPos);
     let best = null;
     let bestDist = PUNCH_RANGE;
-    for (const target of this.entities) {
+    for (let i = 0; i < this.entities.length; i++) {
+      const target = this.entities[i];
       if (target === attacker || target.state === 'ko') continue;
       const d = Math.hypot(punchPos.x - target.x, punchPos.y - target.y);
       if (d < bestDist) {
@@ -644,17 +798,21 @@ class Game {
 
     if (this.level.onPunchHit(this, attacker, best)) return;
 
+    const useSeed = this.networkMode && this.lockstep;
+    const rnd = useSeed ? this._lockstepRnd(best, attacker.type === 'player' ? 11 : 17) : Math.random;
+
     if (best.type === 'player') {
-      best.knockout();
+      best.knockout(rnd);
       this.renderer.shake = 8;
     } else {
-      best.knockout();
+      best.knockout(rnd);
       this.renderer.shake = 4;
       if (attacker.type === 'player') this.npcKoCount++;
     }
   }
 
   endRound() {
+    if (this.state === 'ended' || this.state === 'final') return;
     this.state = 'ended';
     this.ui.screen = 'ended';
     let msg;
@@ -668,20 +826,26 @@ class Game {
       this.ui.showBanner(msg, '#fff');
     }
 
-    if (this._endTimer) clearTimeout(this._endTimer);
+    if (this._endTimer) {
+      clearTimeout(this._endTimer);
+      this._endTimer = null;
+    }
+
+    // 联机：用逻辑帧倒计时，保证两端在同一 frameId 开下一局
+    if (this.networkMode && this.lockstep) {
+      this._nextRoundAtFrame = (this.frameId | 0) + LOCKSTEP_END_FRAMES;
+      console.log('[game] endRound lockstep', {
+        frameId: this.frameId,
+        nextAt: this._nextRoundAtFrame,
+        round: this.round
+      });
+      return;
+    }
+
     this._endTimer = setTimeout(() => {
       this.round++;
       if (this.round > MAX_ROUNDS) {
         this.showFinalWinner();
-      } else if (this.networkMode && this.lockstep) {
-        const nextSeed = ((this.netSeed >>> 0) ^ (this.round * 0x9e3779b9)) >>> 0;
-        this._buildWorld(nextSeed);
-        this.state = 'playing';
-        this.ui.setPlaying();
-        this._logicAt = 0;
-        if (this.network) {
-          this.network.drainAndReset();
-        }
       } else {
         this.level = createLevel(this.levelId);
         this.map = new GameMap(this.level);
@@ -692,6 +856,40 @@ class Game {
         this.ui.setPlaying();
       }
     }, 2800);
+  }
+
+  /** 联机开下一回合：在双方共同的 frameId 上重建世界，不清空帧队列 */
+  _beginNextRoundLockstep(frameId) {
+    this._nextRoundAtFrame = null;
+    this.round++;
+    if (this.round > MAX_ROUNDS) {
+      this.showFinalWinner();
+      return;
+    }
+
+    const nextSeed = ((this.netSeed >>> 0) ^ (this.round * 0x9e3779b9)) >>> 0;
+    this._roundBaseFrame = frameId;
+    this.roundSimFrame = 0;
+    this._buildWorld(nextSeed);
+
+    if (this.players[this.mySlot]) {
+      this.players[this.mySlot].isLocal = true;
+    }
+    for (let i = 0; i < this.players.length; i++) {
+      this.players[i].isLocal = (i === this.mySlot);
+    }
+
+    this.state = 'playing';
+    this.ui.setPlaying({ isHost: !!this.isHost });
+    this.ui.hideBanner();
+    this._logicAt = 0;
+    this.updateRoundInfo();
+    console.log('[game] next round lockstep', {
+      round: this.round,
+      seed: nextSeed,
+      frameId,
+      base: this._roundBaseFrame
+    });
   }
 
   showFinalWinner() {
@@ -776,9 +974,8 @@ class Game {
       if (alpha <= 1) {
         e.syncDraw(alpha);
       } else {
-        // 等帧时外推：最多外推 0.5 帧，避免他人突然定住
-        const t = Math.min(0.5, alpha - 1);
-        // 使用 vx/vy 作短外推，但若速度接近 0 则不外推防漂移
+        // 等帧时外推最多 1 帧，减少停住再跳动的顿挫感
+        const t = Math.min(1, alpha - 1);
         const speed = Math.hypot(e.vx, e.vy);
         if (speed > 0.1) {
           e.drawX = e.x + e.vx * LOCKSTEP_DT * t;
@@ -807,8 +1004,8 @@ class Game {
     let input = this.input.peekVector(0);
     input = this.level.filterPlayerInput(p, input, this) || input;
 
-    // 限制最大预测步长：防止 rAF 延迟导致大跳（最多 3 步≈50ms）
-    const maxSteps = 3;
+    // 预测最多约 1 逻辑帧，减轻每 rAF 碰撞开销
+    const maxSteps = LOCKSTEP_DT;
     const steps = Math.min(maxSteps, Math.max(0, elapsedMs / LOCAL_FRAME_MS));
 
     let x = p.x + (input.vx || 0) * PLAYER_SPEED * steps;
@@ -816,15 +1013,9 @@ class Game {
     x = Math.max(20, Math.min(WORLD_W - 20, x));
     y = Math.max(20, Math.min(WORLD_H - 20, y));
 
-    const ox = p.x;
-    const oy = p.y;
-    p.x = x;
-    p.y = y;
-    this.map.resolveCollision(p, 12);
-    p.drawX = p.x;
-    p.drawY = p.y;
-    p.x = ox;
-    p.y = oy;
+    // 轻量边界即可；完整碰撞只在逻辑帧做，避免渲染线程卡顿
+    p.drawX = x;
+    p.drawY = y;
 
     if (Math.abs(input.vx) > 0.12) {
       p.drawFacing = input.vx >= 0 ? 1 : -1;
@@ -837,17 +1028,24 @@ class Game {
     if (this.state === 'menu' || this.state === 'lobby') {
       this.render();
     } else if (this.networkMode && this.lockstep) {
-      if (this.state === 'playing' && this.network) {
-        const input = this.input.getNetworkInput();
+      if ((this.state === 'playing' || this.state === 'ended') && this.network) {
+        // ended 期间也继续上传/消费帧，倒计时靠 frameId 对齐
+        const input = this.state === 'playing'
+          ? this.input.getNetworkInput()
+          : this._idleUpload;
         const uploaded = this.network.uploadLocalInput(input);
-        if (uploaded) {
+        if (uploaded && this.state === 'playing') {
           this.input.commitNetworkInput();
         }
         const frames = this.network.pollLogicFrames();
         for (let i = 0; i < frames.length; i++) {
-          this.stepNetworkFrame(frames[i].frameId, frames[i].inputs);
+          const fr = frames[i];
+          if (!fr) continue;
+          this.stepNetworkFrame(fr.frameId, fr.inputs);
         }
-        this._updateLockstepVisuals();
+        if (this.state === 'playing') {
+          this._updateLockstepVisuals();
+        }
       }
       this.render();
     } else {
@@ -881,6 +1079,7 @@ class Game {
   async returnToMenu() {
     if (this._endTimer) clearTimeout(this._endTimer);
     this._endTimer = null;
+    this._nextRoundAtFrame = null;
     if (this._toastTimer) { clearTimeout(this._toastTimer); this._toastTimer = null; }
     this.ui.hideBanner();
     if (this.network) {
@@ -891,6 +1090,7 @@ class Game {
     this.lockstep = false;
     this.isHost = false;
     this.mySlot = 0;
+    this._handlingAbort = false;
     this.state = 'menu';
     this.round = 1;
     this.scores = [0, 0, 0, 0];

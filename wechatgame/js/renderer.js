@@ -1,7 +1,7 @@
 const { createOffscreenCanvas } = require('./platform');
 const {
   CANVAS_W, CANVAS_H, WORLD_W, WORLD_H, TILE, COLORS,
-  MOBILE_ENTITY_SCALE
+  MOBILE_ENTITY_SCALE, ROBOT_SCALE
 } = require('./config');
 const { hash2, shadeColor, hexToRgb } = require('./utils');
 const { decorateFloor, drawProp, drawFlower } = require('./scenery');
@@ -19,6 +19,7 @@ class HD2DRenderer {
     this.canvasW = CANVAS_W;
     this.canvasH = CANVAS_H;
     this.entityScale = MOBILE_ENTITY_SCALE;
+    this.robotScale = ROBOT_SCALE;
     this.camera = { x: WORLD_W / 2, y: WORLD_H / 2 };
     this.viewScaleX = 1;
     this.viewScaleY = 1;
@@ -393,6 +394,8 @@ class HD2DRenderer {
     const avg = this.viewScale;
     const entKX = (avg / sx) * this.entityScale;
     const entKY = (avg / sy) * this.entityScale;
+    const robotKX = entKX * this.robotScale;
+    const robotKY = entKY * this.robotScale;
 
     ctx.fillStyle = 'rgba(0,0,0,0.22)';
     for (const t of gameMap.trees) {
@@ -417,7 +420,7 @@ class HD2DRenderer {
       const facing = e.drawFacing != null ? e.drawFacing : e.facing;
       ctx.save();
       ctx.translate(dx, dy);
-      ctx.scale(entKX, entKY);
+      ctx.scale(robotKX, robotKY);
       ctx.translate(-dx, -dy);
       this.drawRobot(ctx, dx, dy, facing, e.animFrame, e.state,
         e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed);

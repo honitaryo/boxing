@@ -17,6 +17,7 @@ class UI {
     this.buttons = [];
     this.netStatus = '';
     this.lobby = null; // { code, isHost, players, ... }
+    this.hostControls = false;
     this._rebuildMenuButtons();
   }
 
@@ -171,14 +172,18 @@ class UI {
     this.selectedLevelId = id;
   }
 
-  setPlaying() {
+  setPlaying(opts) {
     this.screen = 'playing';
     this.banner = null;
+    if (opts && opts.isHost != null) {
+      this.hostControls = !!opts.isHost;
+    }
   }
 
   setLobby(lobby) {
     this.screen = 'lobby';
     this.lobby = lobby;
+    this.hostControls = false;
     this._rebuildLobbyButtons();
   }
 
@@ -190,6 +195,7 @@ class UI {
     this.hudPlayers = [];
     this.lobby = null;
     this.netStatus = '';
+    this.hostControls = false;
     this._rebuildMenuButtons();
   }
 
@@ -230,6 +236,9 @@ class UI {
     if (this.screen === 'playing' || this.screen === 'ended' || this.screen === 'final') {
       const s = this.s;
       if (lx >= 16 * s && lx <= 112 * s && ly >= 12 * s && ly <= 52 * s) {
+        if (this.hostControls && this.screen !== 'final') {
+          return { id: 'abort' };
+        }
         return { id: 'menu' };
       }
     }
@@ -441,14 +450,15 @@ class UI {
       this._text(ctx, this.hintText, w / 2, h - 23 * s);
     }
 
-    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    const abortBtn = this.hostControls && this.screen !== 'final';
+    ctx.fillStyle = abortBtn ? 'rgba(233,69,96,0.75)' : 'rgba(0,0,0,0.5)';
     this._roundRect(ctx, 16 * s, 12 * s, 96 * s, 40 * s, 8 * s);
     ctx.fill();
     ctx.fillStyle = '#fff';
     ctx.font = `${Math.round(14 * s)}px sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    this._text(ctx, '退出', 64 * s, 32 * s);
+    this._text(ctx, abortBtn ? '终止' : '退出', 64 * s, 32 * s);
 
     if (this.banner) {
       ctx.fillStyle = 'rgba(0,0,0,0.65)';

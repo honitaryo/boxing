@@ -11,6 +11,7 @@ class AIController {
     this.mode = options.mode || 'normal'; // normal | erratic | aggressive | follow
     this.followCmd = null; // { vx, vy, punch, stop }
     this.avoidPoints = []; // [{x,y,r}]
+    this._rnd = Math.random;
   }
 
   setCommand(cmd) {
@@ -21,7 +22,9 @@ class AIController {
     this.avoidPoints = points || [];
   }
 
-  update(players, dt = 1) {
+  /** rnd：联机时传入每 AI 独立种子函数，避免状态分叉拖垮全局随机流 */
+  update(players, dt = 1, rnd) {
+    this._rnd = typeof rnd === 'function' ? rnd : Math.random;
     const e = this.entity;
     if (e.state === 'ko' || e.state === 'stun' || e.state === 'punch') return false;
 
@@ -59,11 +62,12 @@ class AIController {
   }
 
   updateErratic(players) {
+    const rnd = this._rnd;
     const e = this.entity;
     if (this.changeDirTimer <= 0) {
-      this.changeDirTimer = 8 + Math.random() * 18;
-      const angle = Math.random() * Math.PI * 2;
-      const speed = AI_SPEED * (1.4 + Math.random() * 1.8);
+      this.changeDirTimer = 8 + rnd() * 18;
+      const angle = rnd() * Math.PI * 2;
+      const speed = AI_SPEED * (1.4 + rnd() * 1.8);
       this.targetVx = Math.cos(angle) * speed;
       this.targetVy = Math.sin(angle) * speed;
     }
@@ -76,6 +80,7 @@ class AIController {
   }
 
   updateNormal(players, dt = 1) {
+    const rnd = this._rnd;
     const e = this.entity;
     const aggressive = this.mode === 'aggressive';
 
@@ -85,12 +90,15 @@ class AIController {
       e.vy *= 0.85;
     } else {
       if (this.changeDirTimer <= 0) {
-        this.changeDirTimer = (aggressive ? 30 : 60) + Math.random() * (aggressive ? 60 : 180);
-        const angle = Math.random() * Math.PI * 2;
-        const speed = AI_SPEED * (0.7 + Math.random() * (aggressive ? 1.2 : 0.6));
+        this.changeDirTimer = (aggressive ? 30 : 60) + rnd() * (aggressive ? 60 : 180);
+        const angle = rnd() * Math.PI * 2;
+        const speed = AI_SPEED * (0.7 + rnd() * (aggressive ? 1.2 : 0.6));
         this.targetVx = Math.cos(angle) * speed;
         this.targetVy = Math.sin(angle) * speed;
-        if (!aggressive && Math.random() < 0.25) this.pauseTimer = 20 + Math.random() * 60;
+        // 固定抽取 2 次随机，避免短路导致联机随机流分叉
+        const pauseRoll = rnd();
+        const pauseDur = rnd();
+        if (!aggressive && pauseRoll < 0.25) this.pauseTimer = 20 + pauseDur * 60;
       }
       e.vx += (this.targetVx - e.vx) * 0.05;
       e.vy += (this.targetVy - e.vy) * 0.05;
@@ -108,6 +116,7 @@ class AIController {
   }
 
   maybePunch(players, inChance, outChance) {
+    const rnd = this._rnd;
     const e = this.entity;
     let nearest = null;
     let nearestDist = Infinity;
@@ -120,18 +129,23 @@ class AIController {
       }
     }
     const inRange = nearest && nearestDist < PUNCH_RANGE + 28;
+    // 固定抽取，禁止 (a && rnd()) || (!a && rnd()) 短路分叉
+    const rollIn = rnd();
+    const rollOut = rnd();
     const shouldTry = this.punchTimer <= 0 && (
-      (inRange && Math.random() < inChance) ||
-      (!inRange && Math.random() < outChance)
+      (inRange && rollIn < inChance) ||
+      (!inRange && rollOut < outChance)
     );
     if (shouldTry) {
+      const durRoll = rnd();
       this.punchTimer = this.mode === 'aggressive'
-        ? 50 + Math.random() * 80
-        : 150 + Math.random() * 220;
+        ? 50 + durRoll * 80
+        : 150 + durRoll * 220;
       if (nearest && nearestDist < 140) e.facing = nearest.x >= e.x ? 1 : -1;
       return e.punch();
     }
-    if (this.punchTimer <= 0) this.punchTimer = 60 + Math.random() * 90;
+    const resetRoll = rnd();
+    if (this.punchTimer <= 0) this.punchTimer = 60 + resetRoll * 90;
     return false;
   }
 

@@ -28,7 +28,7 @@ function hexToRgb(h) {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
-/** 可复现的伪随机（联机开局种子） */
+/** 可复现的伪随机（联机开局种子）— 热路径请用 SeedRng */
 function mulberry32(seed) {
   let t = seed >>> 0;
   return function next() {
@@ -40,4 +40,22 @@ function mulberry32(seed) {
   };
 }
 
-module.exports = { log, hash2, shadeColor, dist, hexToRgb, mulberry32 };
+/** 可 reseed，避免每逻辑帧 new 闭包触发 GC 卡顿 */
+class SeedRng {
+  constructor(seed) {
+    this.t = (seed || 0) >>> 0;
+    this.next = this.next.bind(this);
+  }
+  reseed(seed) {
+    this.t = seed >>> 0;
+  }
+  next() {
+    let t = (this.t + 0x6D2B79F5) | 0;
+    this.t = t;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  }
+}
+
+module.exports = { log, hash2, shadeColor, dist, hexToRgb, mulberry32, SeedRng };

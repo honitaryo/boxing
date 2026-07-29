@@ -96,18 +96,20 @@ class Entity {
     return true;
   }
 
-  stun() {
+  stun(rnd) {
+    const r = typeof rnd === 'function' ? rnd : Math.random;
     this.state = 'stun';
     this.stunTimer = STUN_DURATION;
-    this.vx = (Math.random() - 0.5) * 4;
-    this.vy = (Math.random() - 0.5) * 4;
+    this.vx = (r() - 0.5) * 4;
+    this.vy = (r() - 0.5) * 4;
   }
 
-  knockout() {
+  knockout(rnd) {
+    const r = typeof rnd === 'function' ? rnd : Math.random;
     this.state = 'ko';
     this.koTimer = 120;
-    this.vx = (Math.random() - 0.5) * 6;
-    this.vy = (Math.random() - 0.5) * 6;
+    this.vx = (r() - 0.5) * 6;
+    this.vy = (r() - 0.5) * 6;
   }
 
   expose(frames = 90) {
@@ -118,9 +120,10 @@ class Entity {
     return this.exposedTimer > 0;
   }
 
-  respawn() {
-    this.x = 100 + Math.random() * 1400;
-    this.y = 100 + Math.random() * 1000;
+  respawn(rnd) {
+    const r = typeof rnd === 'function' ? rnd : Math.random;
+    this.x = 100 + r() * 1400;
+    this.y = 100 + r() * 1000;
     this.prevX = this.x;
     this.prevY = this.y;
     this.drawX = this.x;
@@ -132,8 +135,14 @@ class Entity {
     this.state = 'stun';
   }
 
-  getPunchPos() {
-    return { x: this.x + this.facing * 30, y: this.y + 4 };
+  getPunchPos(out) {
+    if (!out) {
+      if (!this._punchPos) this._punchPos = { x: 0, y: 0 };
+      out = this._punchPos;
+    }
+    out.x = this.x + this.facing * 30;
+    out.y = this.y + 4;
+    return out;
   }
 }
 

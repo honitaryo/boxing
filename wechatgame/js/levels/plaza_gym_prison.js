@@ -1,5 +1,6 @@
 const { Level } = require('./Level');
 const { WORLD_W, WORLD_H, CANVAS_W, CANVAS_H } = require('../config');
+const { mulberry32 } = require('../utils');
 /** 草地广场 — 经典混入击倒 */
 class PlazaLevel extends Level {
   constructor() {
@@ -106,32 +107,110 @@ class GymLevel extends Level {
     this.preCombos = [];
     this.preIdleDurations = [];
     this.preCmdDurations = [];
+    this.schedule = [];
+    this._schedIdx = 0;
+    this._appliedSchedKey = '';
+
+    // 联机/单机都用可复现种子；联机必须与 netSeed 绑定
+    let seedBase;
+    if (game && game.networkMode) {
+      seedBase = (
+        ((game.netSeed >>> 0) ^ (((game.round || 1) * 0x9e3779b9) >>> 0) ^ 0x67794d31) >>> 0
+      );
+    } else {
+      seedBase = (Date.now() ^ ((Math.random() * 0x100000000) >>> 0)) >>> 0;
+    }
+    const rnd = mulberry32(seedBase);
 
     const TOTAL_SEQUENCES = 10;
     for (let s = 0; s < TOTAL_SEQUENCES; s++) {
-      const n = 2 + Math.floor(Math.random() * 3);
+      const n = 2 + Math.floor(rnd() * 3);
       const combo = [];
       let lastIdx = -1;
       for (let i = 0; i < n; i++) {
-        let idx = Math.floor(Math.random() * this.commands.length);
+        let idx = Math.floor(rnd() * this.commands.length);
         if (idx === lastIdx) {
-          idx = (idx + 1 + Math.floor(Math.random() * (this.commands.length - 1))) % this.commands.length;
+          idx = (idx + 1 + Math.floor(rnd() * (this.commands.length - 1))) % this.commands.length;
         }
         combo.push(this.commands[idx]);
         lastIdx = idx;
       }
       this.preCombos.push(combo);
-      this.preCmdDurations = this.preCmdDurations || [];
       for (let i = 0; i < n; i++) {
-        this.preCmdDurations.push(this.cmdHold + Math.floor(Math.random() * 36));
+        this.preCmdDurations.push(this.cmdHold + Math.floor(rnd() * 36));
       }
-      this.preIdleDurations.push(this.idleHold + Math.floor(Math.random() * 181));
+      this.preIdleDurations.push(this.idleHold + Math.floor(rnd() * 181));
     }
+
+    // 预生成「逻辑帧 → 指令」时间表，两端只要 roundSimFrame 相同就显示相同指令
+    let t = 0;
+    let cmdDurCursor = 0;
+    for (let s = 0; s < TOTAL_SEQUENCES; s++) {
+      const idleDur = this.preIdleDurations[s];
+      this.schedule.push({
+        key: 'idle:' + s,
+        start: t,
+        end: t + idleDur,
+        phase: 'idle',
+        cmd: null,
+        combo: [],
+        comboIndex: 0
+      });
+      t += idleDur;
+      const combo = this.preCombos[s];
+      for (let i = 0; i < combo.length; i++) {
+        const dur = this.preCmdDurations[cmdDurCursor++] || this.cmdHold;
+        this.schedule.push({
+          key: 'cmd:' + s + ':' + i,
+          start: t,
+          end: t + dur,
+          phase: 'cmd',
+          cmd: combo[i],
+          combo,
+          comboIndex: i
+        });
+        t += dur;
+      }
+    }
+    this.schedule.push({
+      key: 'idle:loop',
+      start: t,
+      end: t + this.idleHold,
+      phase: 'idle',
+      cmd: null,
+      combo: [],
+      comboIndex: 0
+    });
 
     this.cmdTimer = this.preIdleDurations[0];
     this._idleIdx = 0;
     this._cmdDurCursor = 0;
     this.clearCommand(game);
+    this._applyScheduleAt(game, 0);
+  }
+
+  _segmentAt(simFrame) {
+    const t = Math.max(0, simFrame | 0);
+    const list = this.schedule;
+    if (!list || !list.length) return null;
+    for (let i = 0; i < list.length; i++) {
+      const seg = list[i];
+      if (t >= seg.start && t < seg.end) return seg;
+    }
+    return list[list.length - 1];
+  }
+
+  _applyScheduleAt(game, simFrame) {
+    const seg = this._segmentAt(simFrame);
+    if (!seg) return;
+    if (seg.key === this._appliedSchedKey) return;
+    this._appliedSchedKey = seg.key;
+    this.phase = seg.phase;
+    this.current = seg.cmd;
+    this.combo = seg.combo || [];
+    this.comboIndex = seg.comboIndex || 0;
+    if (seg.cmd) this.applyCommand(game);
+    else this.clearCommand(game);
   }
 
   clearCommand(game) {
@@ -158,6 +237,12 @@ class GymLevel extends Level {
   }
 
   update(game) {
+    // 联机：严格按逻辑帧时间表，不依赖递减计数器（避免两端追帧节奏差导致指令错位）
+    if (game && game.networkMode && game.lockstep) {
+      this._applyScheduleAt(game, game.roundSimFrame || 0);
+      return null;
+    }
+
     this.cmdTimer--;
     if (this.cmdTimer <= 0) {
       if (this.phase === 'idle') {
