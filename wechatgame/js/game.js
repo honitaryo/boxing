@@ -1,4 +1,4 @@
-const { WORLD_W, WORLD_H, PLAYER_SPEED, PUNCH_RANGE, MAX_ROUNDS, COLORS } = require('./config');
+const { WORLD_W, WORLD_H, PLAYER_SPEED, PUNCH_RANGE, MAX_ROUNDS, COLORS, MAX_ONLINE_PLAYERS } = require('./config');
 const { InputManager } = require('./input');
 const { Entity } = require('./entity');
 const { AIController } = require('./ai');
@@ -15,6 +15,10 @@ const LOCKSTEP_END_FRAMES = Math.max(1, Math.round(2800 / FRAME_INTERVAL));
 const IDLE_INPUT = { vx: 0, vy: 0, punch: false };
 /** 联机 NPC 数量：过多会导致每逻辑帧碰撞/AI 尖峰卡顿 */
 const ONLINE_AI_COUNT = 12;
+
+function makeInputSlot() {
+  return { vx: 0, vy: 0, punch: false };
+}
 
 class Game {
   constructor(layout) {
@@ -73,8 +77,48 @@ class Game {
     this._aiRng = new SeedRng(0);
     this._punchPos = { x: 0, y: 0 };
     this._idleUpload = { vx: 0, vy: 0, punch: false };
+    // 空帧沿用上一拍摇杆（出拳不沿用），避免玩家一顿一顿而 NPC 仍流畅
+    this._heldInputs = [];
+    this._inputScratch = [];
+    for (let i = 0; i < MAX_ONLINE_PLAYERS; i++) {
+      this._heldInputs[i] = makeInputSlot();
+      this._inputScratch[i] = makeInputSlot();
+    }
 
     this._bindUITouch();
+  }
+
+  _resetHeldInputs() {
+    for (let i = 0; i < this._heldInputs.length; i++) {
+      const h = this._heldInputs[i];
+      h.vx = 0;
+      h.vy = 0;
+      h.punch = false;
+    }
+  }
+
+  /**
+   * 解析本帧玩家输入。微信会下发空帧（actionList 无此人），若当静止会把速度清零造成卡顿。
+   * 摇杆状态保持到下一包；出拳仅在 _live 帧生效。
+   */
+  _resolvePlayerInput(slotIdx, inputsBySlot) {
+    const raw = inputsBySlot ? inputsBySlot[slotIdx] : null;
+    const held = this._heldInputs[slotIdx] || (this._heldInputs[slotIdx] = makeInputSlot());
+    const out = this._inputScratch[slotIdx] || (this._inputScratch[slotIdx] = makeInputSlot());
+
+    if (raw && raw._live) {
+      held.vx = raw.vx || 0;
+      held.vy = raw.vy || 0;
+      out.vx = held.vx;
+      out.vy = held.vy;
+      out.punch = !!raw.punch;
+      return out;
+    }
+
+    out.vx = held.vx;
+    out.vy = held.vy;
+    out.punch = false;
+    return out;
   }
 
   /** 缓冲画布按 DPR 放大，绘图仍用逻辑坐标，文字清晰 */
@@ -568,6 +612,7 @@ class Game {
     this.winner = null;
     this.roundReason = '';
     this.npcKoCount = 0;
+    this._resetHeldInputs();
     this.ui.hideBanner();
 
     const useSeed = seed != null && seed !== undefined;
@@ -682,8 +727,9 @@ class Game {
         continue;
       }
 
-      let raw = inputsBySlot[p.playerIdx];
-      let input = (raw && raw._live) ? raw : IDLE_INPUT;
+      let input = this.networkMode && this.lockstep
+        ? this._resolvePlayerInput(p.playerIdx, inputsBySlot)
+        : (inputsBySlot[p.playerIdx] || IDLE_INPUT);
       input = this.level.filterPlayerInput(p, input, this) || input;
       p.vx = (input.vx || 0) * PLAYER_SPEED;
       p.vy = (input.vy || 0) * PLAYER_SPEED;
@@ -1013,9 +1059,10 @@ class Game {
     x = Math.max(20, Math.min(WORLD_W - 20, x));
     y = Math.max(20, Math.min(WORLD_H - 20, y));
 
-    // 轻量边界即可；完整碰撞只在逻辑帧做，避免渲染线程卡顿
-    p.drawX = x;
-    p.drawY = y;
+    // 向预测点收敛，避免逻辑帧瞬间把绘制坐标拽回权威点造成「抖一下」
+    const smooth = 0.55;
+    p.drawX = p.drawX + (x - p.drawX) * smooth;
+    p.drawY = p.drawY + (y - p.drawY) * smooth;
 
     if (Math.abs(input.vx) > 0.12) {
       p.drawFacing = input.vx >= 0 ? 1 : -1;

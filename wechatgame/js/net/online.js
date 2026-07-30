@@ -171,6 +171,8 @@ class OnlineNetwork {
     this._lastUploadAt = 0;
     this._lastUploadKey = '';
     this._lastPunchSent = false;
+    this._lastUploadVx = 0;
+    this._lastUploadVy = 0;
     this._lastQueuedFrameId = -1;
 
     // 环形帧队列（避免 shift 造成 O(n) 卡顿与 GC）
@@ -925,7 +927,7 @@ class OnlineNetwork {
     return this._pollOut;
   }
 
-  /** 仅对局开始后 uploadFrame；按 gameTick 节流，出拳边沿优先上报。
+  /** 仅对局开始后 uploadFrame；按 gameTick 节流，出拳边沿 / 停摇杆优先上报。
    *  返回 true 表示实际上传已发生（调用方可据此提交输入消费）。 */
   uploadLocalInput(input) {
     if (!this._gameStarted || !this.server || this.clientId == null) return false;
@@ -934,10 +936,15 @@ class OnlineNetwork {
     const vy = (input && input.vy) || 0;
     const punch = !!(input && input.punch);
     const punchEdge = punch && !this._lastPunchSent;
-    if (!punchEdge && now - this._lastUploadAt < this.frameInterval) return false;
+    const moving = Math.abs(vx) > 0.02 || Math.abs(vy) > 0.02;
+    const wasMoving = Math.abs(this._lastUploadVx) > 0.02 || Math.abs(this._lastUploadVy) > 0.02;
+    const stopEdge = wasMoving && !moving;
+    if (!punchEdge && !stopEdge && now - this._lastUploadAt < this.frameInterval) return false;
 
     this._lastPunchSent = punch;
     this._lastUploadAt = now;
+    this._lastUploadVx = vx;
+    this._lastUploadVy = vy;
 
     const x = Math.round(vx * 100) / 100;
     const y = Math.round(vy * 100) / 100;
@@ -1223,6 +1230,8 @@ class OnlineNetwork {
     this._lastUploadAt = 0;
     this._lastUploadKey = '';
     this._lastPunchSent = false;
+    this._lastUploadVx = 0;
+    this._lastUploadVy = 0;
     if (resetLogin) this.loggedIn = false;
   }
 }
