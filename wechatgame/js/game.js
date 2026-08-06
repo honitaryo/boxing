@@ -512,28 +512,24 @@ class Game {
 
   _shareRoomCode() {
     const shortCode = this._getShareCode();
-    const accessInfo = this._getAccessInfo();
-    if (!accessInfo && !shortCode) {
-      if (wx.showToast) wx.showToast({ title: '房间未就绪', icon: 'none' });
+    if (!shortCode) {
+      if (wx.showToast) wx.showToast({ title: '房间码尚未生成', icon: 'none' });
       return;
     }
-    // 对齐 minigame-demo：分享带 accessInfo，好友点开即可加入
+    // 只用短码分享，绝不传 accessInfo（过长会触发微信内容审核拦截）
     if (typeof wx.shareAppMessage === 'function') {
       wx.shareAppMessage({
-        title: shortCode
-          ? `来联机对战，房间码 ${shortCode}`
-          : '来联机拳击对战',
-        query: accessInfo
-          ? `accessInfo=${encodeURIComponent(accessInfo)}`
-          : `join=${encodeURIComponent(shortCode)}`
+        title: `拳击特工 联机房间 ${shortCode}`,
+        query: 'join=' + encodeURIComponent(shortCode)
       });
-      this.ui.setNetStatus(shortCode ? `已调起转发 · ${shortCode}` : '已调起转发');
+      this.ui.setNetStatus('已调起转发 · ' + shortCode);
       return;
     }
+    // 降级：API 不可用时展示房间码
     if (wx.showModal) {
       wx.showModal({
         title: '房间码',
-        content: shortCode || accessInfo,
+        content: shortCode,
         showCancel: false
       });
     }

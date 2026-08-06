@@ -15,29 +15,31 @@ function main() {
   game.start();
 
   if (typeof wx !== 'undefined') {
+    // 开启右上角「转发」菜单（menus 为 Beta 且仅 Android 生效，默认即 shareAppMessage）
     if (wx.showShareMenu) {
       wx.showShareMenu({
-        withShareTicket: true,
-        menus: ['shareAppMessage', 'shareTimeline']
+        menus: ['shareAppMessage']
       });
     }
+
+    // 被动转发：用户点右上角菜单「转发」时触发
+    // 只用短码，绝不传 accessInfo（过长会触发微信内容审核拦截）
     if (wx.onShareAppMessage) {
       wx.onShareAppMessage(() => {
         const shortCode = (game.network && game.network.shortCode) || '';
-        const accessInfo = (game.network && game.network.accessInfo) || '';
         return {
-          title: shortCode ? `来联机对战，房间码 ${shortCode}` : '来玩拳击特工联机',
-          query: accessInfo
-            ? `accessInfo=${encodeURIComponent(accessInfo)}`
-            : (shortCode ? `join=${encodeURIComponent(shortCode)}` : '')
+          title: shortCode ? `拳击特工 联机房间 ${shortCode}` : '拳击特工 多人联机对战',
+          query: shortCode ? ('join=' + encodeURIComponent(shortCode)) : ''
         };
       });
     }
+
+    // 从分享卡片进入：解析短码加入房间
     if (wx.onShow) {
       wx.onShow((res) => {
         if (!game.gameLoopId) game._ensureLoop();
         const q = (res && res.query) || {};
-        if ((q.accessInfo || q.join) && game.state === 'menu') {
+        if ((q.join || q.accessInfo) && game.state === 'menu') {
           game.tryJoinFromQuery(q);
         }
       });
