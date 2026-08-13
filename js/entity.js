@@ -20,6 +20,7 @@ export class Entity {
     this.exposedTimer = 0;
     this.penalty = 0;
     this.meta = {};
+    this.fx = [];
   }
 
   update() {
@@ -90,6 +91,7 @@ export class Entity {
     this.koTimer = 120;
     this.vx = (Math.random() - 0.5) * 6;
     this.vy = (Math.random() - 0.5) * 6;
+    this.fx.length = 0;
   }
 
   expose(frames = 90) {
@@ -108,6 +110,7 @@ export class Entity {
     this.vy = 0;
     this.stunTimer = 60;
     this.state = 'stun';
+    this.fx.length = 0;
   }
 
   getPunchPos() {

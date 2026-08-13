@@ -337,18 +337,124 @@ class HD2DRenderer {
     ctx.fillRect(sx + (f > 0 ? 18 : -4), by + 10 + armSwing, 4, 8);
     ctx.fillRect(sx + (f > 0 ? -2 : 14), by + 10 - armSwing, 4, 8);
 
-    if (state === 'punch') {
-      ctx.fillStyle = 'rgba(255,255,255,0.8)';
-      ctx.beginPath();
-      ctx.arc(x + f * 24, y - 2, 8, 0, Math.PI * 2);
-      ctx.fill();
-    }
     if (state === 'stun') {
       ctx.fillStyle = `rgba(255,200,0,${0.3 + Math.sin(this.time * 0.3) * 0.2})`;
       ctx.beginPath();
       ctx.arc(x, y - 10, 18, 0, Math.PI * 2);
       ctx.fill();
     }
+  }
+
+  stepFx(e) {
+    const ps = e.fx;
+    if (e.state === 'punch') {
+      if (e.type === 'player') this.emitFlameParticles(e, ps);
+      else this.emitLaserParticles(e, ps);
+    }
+    for (let i = ps.length - 1; i >= 0; i--) {
+      const p = ps[i];
+      p.life--;
+      if (p.life <= 0) {
+        ps.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vx *= 0.92;
+      p.vy *= 0.92;
+      if (p.kind !== 'laser') {
+        p.y -= 0.28;
+        p.size += 0.03;
+      }
+    }
+  }
+
+  emitFlameParticles(e, ps) {
+    const pd = e.punchDir || { x: e.facing, y: 0 };
+    const px = e.x + pd.x * 24;
+    const py = e.y - 2 + pd.y * 24;
+    for (let i = 0; i < 3; i++) {
+      const life = 16 + Math.random() * 14;
+      ps.push({
+        kind: 'flame',
+        x: px + (Math.random() - 0.5) * 6,
+        y: py + (Math.random() - 0.5) * 4,
+        vx: Math.cos(Math.random() * Math.PI * 2) * (0.25 + Math.random() * 0.7),
+        vy: Math.sin(Math.random() * Math.PI * 2) * (0.25 + Math.random() * 0.7) - 0.4 - Math.random() * 0.9,
+        life,
+        maxLife: life,
+        size: 1.6 + Math.random() * 2.6,
+        seed: Math.random() * 6.28
+      });
+    }
+    if (ps.length > 150) ps.splice(0, ps.length - 150);
+  }
+
+  emitLaserParticles(e, ps) {
+    const pd = e.punchDir || { x: e.facing, y: 0 };
+    const px = e.x + pd.x * 24;
+    const py = e.y - 2 + pd.y * 24;
+    for (let i = 0; i < 3; i++) {
+      const life = 10 + Math.random() * 12;
+      const sp = 1.6 + Math.random() * 3.4;
+      ps.push({
+        kind: 'laser',
+        x: px + (Math.random() - 0.5) * 4,
+        y: py + (Math.random() - 0.5) * 3,
+        vx: pd.x * sp,
+        vy: pd.y * sp + (Math.random() - 0.5) * 1.2,
+        life,
+        maxLife: life,
+        size: 1.8 + Math.random() * 2.2,
+        seed: Math.random() * 6.28
+      });
+    }
+    if (ps.length > 150) ps.splice(0, ps.length - 150);
+  }
+
+  drawFxParticles(ctx, e) {
+    const ps = e.fx;
+    if (!ps || ps.length === 0) return;
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < ps.length; i++) {
+      const p = ps[i];
+      if (p.kind === 'laser') this.drawLaserParticle(ctx, p);
+      else this.drawFlameParticle(ctx, p);
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  drawFlameParticle(ctx, p) {
+    const t = p.life / p.maxLife;
+    if (t <= 0) return;
+    const flicker = 0.75 + 0.25 * Math.sin(this.time * 0.6 + p.seed * 3);
+    const grow = 0.45 + Math.sin(t * Math.PI) * 0.75;
+    const size = p.size * grow * flicker;
+    const alpha = Math.min(1, t * 1.5) * 0.55;
+    ctx.fillStyle = `rgba(255,${Math.round(140 + t * 115)},${Math.round(40 + t * 120)},${alpha})`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(0.5, size), 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  drawLaserParticle(ctx, p) {
+    const t = p.life / p.maxLife;
+    if (t <= 0) return;
+    const alpha = Math.min(1, t * 1.6) * 0.7;
+    const w = Math.max(0.8, p.size * t);
+    const ex = p.x - p.vx * 2.6;
+    const ey = p.y - p.vy * 2.6;
+    ctx.strokeStyle = `rgba(120,210,255,${alpha})`;
+    ctx.lineCap = 'round';
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    ctx.moveTo(ex, ey);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+    ctx.fillStyle = `rgba(230,250,255,${alpha * 0.9})`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(0.6, w * 0.7), 0, Math.PI * 2);
+    ctx.fill();
   }
 
   drawLocalMarker(ctx, x, y) {
@@ -425,6 +531,8 @@ class HD2DRenderer {
       this.drawRobot(ctx, dx, dy, facing, e.animFrame, e.state,
         e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed);
       if (e.isLocal) this.drawLocalMarker(ctx, dx, dy);
+      this.stepFx(e);
+      this.drawFxParticles(ctx, e);
       ctx.restore();
     }
 

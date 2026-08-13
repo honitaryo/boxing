@@ -23,6 +23,8 @@ class Entity {
     this.exposedTimer = 0;
     this.penalty = 0;
     this.meta = {};
+    this.fx = [];
+    this.punchDir = { x: 1, y: 0 };
   }
 
   /** 逻辑帧推进前快照，供渲染插值 */
@@ -92,8 +94,28 @@ class Entity {
     this.state = 'punch';
     this.stateTimer = 12;
     this.punchCooldown = PUNCH_COOLDOWN;
+    this.getPunchDir(this.punchDir);
     log('PUNCH EXECUTED');
     return true;
+  }
+
+  /**
+   * 8 方向出拳：按当前移动速度方向取最近的方向（上/下/左/右/四斜向），
+   * 站立时回退到水平 facing。返回的单位向量写入 out 并回传。
+   */
+  getPunchDir(out) {
+    out = out || this.punchDir;
+    const sp = Math.hypot(this.vx, this.vy);
+    let ang;
+    if (sp > 0.3) {
+      ang = Math.atan2(this.vy, this.vx);
+    } else {
+      ang = this.facing > 0 ? 0 : Math.PI;
+    }
+    const snapped = Math.round(ang / (Math.PI / 4)) * (Math.PI / 4);
+    out.x = Math.cos(snapped);
+    out.y = Math.sin(snapped);
+    return out;
   }
 
   stun(rnd) {
@@ -110,6 +132,7 @@ class Entity {
     this.koTimer = 120;
     this.vx = (r() - 0.5) * 6;
     this.vy = (r() - 0.5) * 6;
+    this.fx.length = 0;
   }
 
   expose(frames = 90) {
@@ -133,6 +156,7 @@ class Entity {
     this.vy = 0;
     this.stunTimer = 60;
     this.state = 'stun';
+    this.fx.length = 0;
   }
 
   getPunchPos(out) {
@@ -140,8 +164,8 @@ class Entity {
       if (!this._punchPos) this._punchPos = { x: 0, y: 0 };
       out = this._punchPos;
     }
-    out.x = this.x + this.facing * 30;
-    out.y = this.y + 4;
+    out.x = this.x + this.punchDir.x * 30;
+    out.y = this.y + 4 + this.punchDir.y * 30;
     return out;
   }
 }

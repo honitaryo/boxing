@@ -206,7 +206,8 @@ export class HD2DRenderer {
     return (this.shadeCache[key] = shadeColor(color, percent));
   }
 
-  drawRobot(ctx, x, y, facing, frame, state, _color, _isPlayer, exposed) {
+  drawRobot(ctx, x, y, facing, frame, state, _color, _isPlayer, exposed, stateTimer = 0) {
+    const PUNCH_FRAMES = 12;
     const f = facing;
 
     if (exposed && state !== 'ko') {
@@ -304,10 +305,7 @@ export class HD2DRenderer {
     ctx.fillRect(sx + (f > 0 ? -2 : 14), by + 10 - armSwing, 4, 8);
 
     if (state === 'punch') {
-      ctx.fillStyle = 'rgba(255,255,255,0.8)';
-      ctx.beginPath();
-      ctx.arc(x + f * 24, y - 2, 8, 0, Math.PI * 2);
-      ctx.fill();
+      this.drawPunchEffect(ctx, x, y, f, _isPlayer, stateTimer, PUNCH_FRAMES);
     }
     if (state === 'stun') {
       ctx.fillStyle = `rgba(255,200,0,${0.3 + Math.sin(this.time * 0.3) * 0.2})`;
@@ -315,6 +313,121 @@ export class HD2DRenderer {
       ctx.arc(x, y - 10, 18, 0, Math.PI * 2);
       ctx.fill();
     }
+  }
+
+  drawPunchEffect(ctx, x, y, f, isPlayer, stateTimer, punchFrames = 12) {
+    if (isPlayer) return;
+    const t = stateTimer == null ? 0.5 : Math.min(1, Math.max(0, 1 - stateTimer / punchFrames));
+    this.drawLaserBeam(ctx, x + f * 10, y - 4, f, t);
+  }
+
+  drawLaserBeam(ctx, sx, sy, f, t) {
+    const ext = Math.min(1, t / 0.28);
+    const fade = Math.max(0, Math.min(1, (t - 0.5) / 0.5));
+    const len = 46 * ext;
+    const ex = sx + f * len;
+    const alpha = (1 - fade) * (0.75 + 0.25 * Math.sin(this.time * 0.5));
+    if (alpha <= 0.02 || len < 1) return;
+
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = `rgba(40,140,255,${alpha * 0.3})`;
+    ctx.lineWidth = 12;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ex, sy);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(120,210,255,${alpha * 0.85})`;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ex, sy);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(255,255,255,${alpha})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ex, sy);
+    ctx.stroke();
+
+    ctx.fillStyle = `rgba(160,225,255,${alpha * 0.6})`;
+    ctx.beginPath();
+    ctx.arc(ex, sy, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < 3; i++) {
+      const ph = this.time * 1.2 + i * 2.1;
+      const sh = ph % (len * 0.6);
+      const px = sx + f * (len * 0.4 + sh);
+      const py = sy + Math.sin(ph * 2.3) * 3 - 1;
+      ctx.fillStyle = `rgba(160,225,255,${alpha * (0.5 - (ph % 1) * 0.35)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  stepFx(e) {
+    let ps = e.fx;
+    if (e.type === 'player' && e.state === 'punch') {
+      this.emitFlameParticles(e, ps);
+    }
+    for (let i = ps.length - 1; i >= 0; i--) {
+      const p = ps[i];
+      p.life--;
+      if (p.life <= 0) {
+        ps.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vx *= 0.92;
+      p.vy *= 0.92;
+      p.y -= 0.28;
+      p.size += 0.03;
+    }
+  }
+
+  emitFlameParticles(e, ps) {
+    const px = e.x + e.facing * 24;
+    const py = e.y - 2;
+    for (let i = 0; i < 3; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const sp = 0.25 + Math.random() * 0.7;
+      const life = 16 + Math.random() * 14;
+      ps.push({
+        x: px + (Math.random() - 0.5) * 6,
+        y: py + (Math.random() - 0.5) * 4,
+        vx: Math.cos(ang) * sp,
+        vy: Math.sin(ang) * sp - 0.4 - Math.random() * 0.9,
+        life,
+        maxLife: life,
+        size: 1.6 + Math.random() * 2.6,
+        seed: Math.random() * 6.28
+      });
+    }
+    if (ps.length > 150) ps.splice(0, ps.length - 150);
+  }
+
+  drawFlameParticles(ctx, e) {
+    const ps = e.fx;
+    if (!ps || ps.length === 0) return;
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < ps.length; i++) {
+      const p = ps[i];
+      const t = p.life / p.maxLife;
+      if (t <= 0) continue;
+      const flicker = 0.75 + 0.25 * Math.sin(this.time * 0.6 + p.seed * 3);
+      const grow = 0.45 + Math.sin(t * Math.PI) * 0.75;
+      const size = p.size * grow * flicker;
+      const alpha = Math.min(1, t * 1.5) * 0.55;
+      const g = Math.round(140 + t * 115);
+      const b = Math.round(40 + t * 120);
+      ctx.fillStyle = `rgba(255,${g},${b},${alpha})`;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, Math.max(0.5, size), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
   }
 
   render(gameMap, entities, players, level, game) {
@@ -357,7 +470,9 @@ export class HD2DRenderer {
     for (let i = 0; i < all.length; i++) {
       const e = all[i];
       this.drawRobot(ctx, e.x, e.y, e.facing, e.animFrame, e.state,
-        e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed);
+        e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed, e.stateTimer);
+      this.stepFx(e);
+      this.drawFlameParticles(ctx, e);
     }
 
     for (const t of gameMap.trees) {
