@@ -1,7 +1,7 @@
 /**
  * Canvas 菜单 / 联机大厅 / HUD
  */
-const { CANVAS_W, CANVAS_H, COLORS, MAX_ONLINE_PLAYERS } = require('./config');
+const { CANVAS_W, CANVAS_H, COLORS, MAX_ONLINE_PLAYERS, SKINS } = require('./config');
 const { listLevels } = require('./levels/registry');
 
 class UI {
@@ -90,7 +90,7 @@ class UI {
       });
     });
 
-    const btnW = Math.min(210, (w - padX * 2 - actionGap * 2) / 3);
+    const btnW = Math.min(200, (w - padX * 2 - actionGap * 2) / 3);
     const totalW = btnW * 3 + actionGap * 2;
     const bx0 = (w - totalW) / 2;
     this.buttons.push({
@@ -99,14 +99,14 @@ class UI {
       label: '单人'
     });
     this.buttons.push({
-      id: 'host',
-      x: bx0 + btnW + actionGap, y: actionY, w: btnW, h: actionH,
-      label: '创建房间'
+      id: 'shop',
+      x: bx0 + (btnW + actionGap), y: actionY, w: btnW, h: actionH,
+      label: '皮肤市场'
     });
     this.buttons.push({
-      id: 'join',
+      id: 'match',
       x: bx0 + (btnW + actionGap) * 2, y: actionY, w: btnW, h: actionH,
-      label: '加入房间'
+      label: '在线匹配'
     });
   }
 
@@ -196,7 +196,16 @@ class UI {
     this.lobby = null;
     this.netStatus = '';
     this.hostControls = false;
+    this.shopError = null;
     this._rebuildMenuButtons();
+  }
+
+  /** 进入皮肤市场：shop = { coins, owned:[], equipped, error? } */
+  setShop(shop) {
+    this.screen = 'shop';
+    this.shop = shop || { coins: 0, owned: [], equipped: 'default' };
+    this.shopError = (shop && shop.error) || null;
+    this._rebuildShopButtons();
   }
 
   setNetStatus(text) {
@@ -224,7 +233,7 @@ class UI {
   }
 
   hitTest(lx, ly) {
-    if (this.screen === 'menu' || this.screen === 'lobby') {
+    if (this.screen === 'menu' || this.screen === 'lobby' || this.screen === 'shop') {
       for (let i = this.buttons.length - 1; i >= 0; i--) {
         const b = this.buttons[i];
         if (b.w <= 0) continue;
@@ -248,6 +257,7 @@ class UI {
   draw(ctx) {
     if (this.screen === 'menu') this._drawMenu(ctx);
     else if (this.screen === 'lobby') this._drawLobby(ctx);
+    else if (this.screen === 'shop') this._drawShop(ctx);
     else this._drawHUD(ctx);
   }
 
@@ -289,9 +299,9 @@ class UI {
 
     for (const b of this.buttons) {
       if (b.w <= 0) continue;
-      const isAction = b.id === 'start' || b.id === 'host' || b.id === 'join';
+      const isAction = b.id === 'start' || b.id === 'host' || b.id === 'join' || b.id === 'match' || b.id === 'shop';
       if (isAction) {
-        ctx.fillStyle = b.id === 'host' ? '#e94560' : (b.id === 'join' ? '#4ecdc4' : '#3d5a80');
+        ctx.fillStyle = b.id === 'shop' ? '#4ecdc4' : (b.id === 'match' ? '#e94560' : (b.id === 'join' ? '#4ecdc4' : '#3d5a80'));
         this._roundRect(ctx, b.x, b.y, b.w, b.h, Math.min(8, b.h * 0.2));
         ctx.fill();
         ctx.fillStyle = '#fff';
@@ -359,10 +369,10 @@ class UI {
     ctx.fillStyle = '#99aabb';
     ctx.font = `${Math.round(13 * s)}px sans-serif`;
     ctx.textBaseline = 'alphabetic';
-    this._text(ctx, 
+    this._text(ctx,
       lobby.isHost
-        ? '你是房主 · 复制/转发房间码 · 满 2 人可开战'
-        : '你是加入方 · 等待房主开始',
+        ? (lobby.matching ? '在线匹配中 · 等待玩家加入 · 满 2 人后点「开始对战」' : '你是房主 · 满 2 人后点「开始对战」 · 可转发房间码邀请')
+        : '已匹配 · 等待房主开始对战…',
       w / 2,
       h * 0.34
     );
@@ -403,6 +413,146 @@ class UI {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       this._text(ctx, b.label, b.x + b.w / 2, b.y + b.h / 2);
+    }
+  }
+
+  _rebuildShopButtons() {
+    const w = this.w, h = this.h;
+    const btnW = Math.max(120, Math.min(180, w * 0.4));
+    const btnH = Math.max(38, Math.min(46, h * 0.1));
+    const backY = h - btnH - Math.max(14, h * 0.025); // 返回按钮贴底
+    this.buttons = [];
+    this.buttons.push({
+      id: 'shop_back',
+      x: (w - btnW) / 2,
+      y: backY,
+      w: btnW,
+      h: btnH,
+      label: '返回主菜单'
+    });
+
+    // 皮肤卡片网格（2 列）：在返回按钮之上自适应分配高度，
+    // 不设过高下限，保证任何屏幕都不会盖住按钮
+    const cols = 2;
+    const padH = Math.max(18, w * 0.045);
+    const gap = Math.max(10, w * 0.03);
+    const gridTop = h * 0.26;
+    const gridBottom = backY - Math.max(10, h * 0.02);
+    const rows = Math.ceil(SKINS.length / cols);
+    const cardH = Math.max(44, Math.min(92, (gridBottom - gridTop - gap * (rows - 1)) / rows));
+    const cardW = (w - padH * 2 - gap * (cols - 1)) / cols;
+    SKINS.forEach((skin, i) => {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      this.buttons.push({
+        id: 'skin:' + skin.id,
+        skinId: skin.id,
+        x: padH + col * (cardW + gap),
+        y: gridTop + row * (cardH + gap),
+        w: cardW, h: cardH
+      });
+    });
+  }
+
+  _drawShop(ctx) {
+    const w = this.w, h = this.h, s = this.s;
+    ctx.fillStyle = '#0e0e18';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.fillStyle = '#4ecdc4';
+    ctx.font = `bold ${Math.round(28 * s)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    this._text(ctx, '皮肤市场', w / 2, h * 0.08);
+
+    // 金币栏
+    const coins = this.shop ? (this.shop.coins | 0) : 0;
+    ctx.fillStyle = 'rgba(255,230,109,0.14)';
+    this._roundRect(ctx, w * 0.06, h * 0.11, w * 0.88, Math.max(40, h * 0.07), 8);
+    ctx.fill();
+    ctx.fillStyle = '#ffe66d';
+    ctx.font = `bold ${Math.round(Math.max(20, 24 * s))}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    this._text(ctx, `★ 金币  ${coins}`, w / 2, h * 0.11 + Math.max(40, h * 0.07) / 2);
+
+    if (this.shopError) {
+      ctx.fillStyle = '#ff6b81';
+      ctx.font = `bold ${Math.round(Math.max(15, 18 * s))}px sans-serif`;
+      this._text(ctx, this.shopError, w / 2, h * 0.215);
+    }
+
+    const owned = this.shop ? (this.shop.owned || []) : [];
+    const equipped = this.shop ? (this.shop.equipped || 'default') : 'default';
+
+    for (const b of this.buttons) {
+      if (b.id === 'shop_back') {
+        ctx.fillStyle = '#3d5a80';
+        this._roundRect(ctx, b.x, b.y, b.w, b.h, 8);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.font = `bold ${Math.round(15 * s)}px sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        this._text(ctx, b.label, b.x + b.w / 2, b.y + b.h / 2);
+        continue;
+      }
+      if (!b.skinId) continue;
+      const skin = SKINS.find(x => x.id === b.skinId);
+      if (!skin) continue;
+      const isOwned = owned.indexOf(skin.id) >= 0;
+      const isEq = equipped === skin.id;
+
+      ctx.fillStyle = isEq ? 'rgba(233,69,96,0.30)' : 'rgba(15,52,96,0.55)';
+      this._roundRect(ctx, b.x, b.y, b.w, b.h, 10);
+      ctx.fill();
+      if (isEq) {
+        ctx.strokeStyle = '#e94560';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      const padL = Math.max(10, b.w * 0.05);
+      // 左侧预览方块：小机器人配色示意（不与右侧文字重叠）
+      const pal = skin.colors;
+      const sw = b.h * 0.52;                 // 预览方块尺寸
+      const swx = b.x + padL;
+      const swy = b.y + (b.h - sw) / 2;
+      ctx.fillStyle = pal.dark;
+      ctx.fillRect(swx, swy, sw, sw);
+      ctx.fillStyle = pal.body;              // 机壳主体
+      ctx.fillRect(swx + sw * 0.12, swy + sw * 0.12, sw * 0.76, sw * 0.76);
+      ctx.fillStyle = pal.hi;                // 高光面板
+      ctx.fillRect(swx + sw * 0.24, swy + sw * 0.24, sw * 0.52, sw * 0.3);
+      ctx.fillStyle = pal.eye;               // 双眼
+      ctx.fillRect(swx + sw * 0.28, swy + sw * 0.32, sw * 0.12, sw * 0.14);
+      ctx.fillRect(swx + sw * 0.6, swy + sw * 0.32, sw * 0.12, sw * 0.14);
+      if (isEq) {
+        ctx.strokeStyle = '#e94560';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(swx - 1, swy - 1, sw + 2, sw + 2);
+      }
+
+      // 右侧文字区：名称 / 描述 / 状态 三行
+      const tx = swx + sw + padL;
+      const tw = b.x + b.w - tx - padL;
+
+      ctx.fillStyle = '#fff';
+      ctx.font = `bold ${Math.round(Math.max(13, b.h * 0.22))}px sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      this._text(ctx, skin.name, tx, b.y + b.h * 0.22);
+
+      ctx.fillStyle = '#99aabc';
+      ctx.font = `${Math.round(Math.max(9, b.h * 0.15))}px sans-serif`;
+      this._text(ctx, this._truncate(ctx, skin.desc, tw), tx, b.y + b.h * 0.48);
+
+      let stText, stColor;
+      if (isEq) { stText = '✔ 装备中'; stColor = '#e94560'; }
+      else if (isOwned) { stText = '点击装备'; stColor = '#4ecdc4'; }
+      else { stText = `购买  ${skin.price} 金币`; stColor = '#ffe66d'; }
+      ctx.fillStyle = stColor;
+      ctx.font = `bold ${Math.round(Math.max(11, b.h * 0.18))}px sans-serif`;
+      this._text(ctx, stText, tx, b.y + b.h * 0.75);
     }
   }
 

@@ -240,7 +240,7 @@ class HD2DRenderer {
     return (this.shadeCache[key] = shadeColor(color, percent));
   }
 
-  drawRobot(ctx, x, y, facing, frame, state, _color, _isPlayer, exposed) {
+  drawRobot(ctx, x, y, facing, frame, state, _color, _isPlayer, exposed, skin) {
     const f = facing;
 
     if (exposed && state !== 'ko') {
@@ -250,10 +250,13 @@ class HD2DRenderer {
       ctx.fill();
     }
 
-    const body = COLORS.robotBody;
-    const dark = COLORS.robotDark;
-    const mid = COLORS.robotDark;
-    const hi = '#d0d0d0';
+    // 皮肤配色：仅本地玩家传入 skin；默认配色对所有实体（对手/AI）保持不变
+    const pal = skin && skin.colors;
+    const body = (pal && pal.body) || COLORS.robotBody;
+    const dark = (pal && pal.dark) || COLORS.robotDark;
+    const mid = (pal && pal.mid) || COLORS.robotDark;
+    const hi = (pal && pal.hi) || '#d0d0d0';
+    const eyeColor = (pal && pal.eye) || COLORS.robotEye;
 
     // 倒地：身体横躺在地上
     if (state === 'ko') {
@@ -318,7 +321,6 @@ class HD2DRenderer {
     ctx.fillStyle = hi;
     ctx.fillRect(sx + 6, by + 2, 8, 6);
 
-    const eyeColor = COLORS.robotEye;
     const eyeX = f > 0 ? 2 : 0;
     ctx.fillStyle = eyeColor;
     ctx.fillRect(sx + 6 + eyeX, by + 4, 3, 3);
@@ -529,7 +531,7 @@ class HD2DRenderer {
       ctx.scale(robotKX, robotKY);
       ctx.translate(-dx, -dy);
       this.drawRobot(ctx, dx, dy, facing, e.animFrame, e.state,
-        e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed);
+        e.type === 'player' ? e.color : null, e.type === 'player', e.isExposed, e.skin);
       if (e.isLocal) this.drawLocalMarker(ctx, dx, dy);
       this.stepFx(e);
       this.drawFxParticles(ctx, e);

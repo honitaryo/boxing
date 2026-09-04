@@ -50,10 +50,61 @@ const PLAYER_BINDS = [
   { up: 'KeyT', down: 'KeyG', left: 'KeyF', right: 'KeyH', punch: 'KeyY', name: 'P4', color: COLORS.p4 }
 ];
 
+/**
+ * 皮肤市场：机器人配色皮肤。
+ * 仅「本地玩家自己」应用皮肤；对手玩家与 NPC 一律使用默认配色（见 COLORS.robot*），
+ * 故其他玩家看到你仍是默认皮肤——本方皮肤仅自己可见。
+ * price=0 表示默认拥有。
+ */
+const SKINS = [
+  {
+    id: 'default',
+    name: '原厂白',
+    desc: '经典灰白机壳',
+    price: 0,
+    colors: { body: '#b8b8b8', dark: '#7a7a7a', mid: '#7a7a7a', hi: '#d0d0d0', eye: '#ff4444' }
+  },
+  {
+    id: 'crimson',
+    name: '赤焰红',
+    desc: '勇敢无畏的机甲',
+    price: 120,
+    colors: { body: '#e94560', dark: '#7a1c2c', mid: '#a4283c', hi: '#ff8f9f', eye: '#ffe66d' }
+  },
+  {
+    id: 'cobalt',
+    name: '深海蓝',
+    desc: '冷静的深海利刃',
+    price: 120,
+    colors: { body: '#3a6ea5', dark: '#1b3a63', mid: '#2a5280', hi: '#9fdcff', eye: '#ffe66d' }
+  },
+  {
+    id: 'emerald',
+    name: '翡翠绿',
+    desc: '迅捷的丛林猎手',
+    price: 150,
+    colors: { body: '#2f9e63', dark: '#145c36', mid: '#207a49', hi: '#a8ecc4', eye: '#ff4444' }
+  },
+  {
+    id: 'obsidian',
+    name: '曜石黑',
+    desc: '暗夜行者涂装',
+    price: 180,
+    colors: { body: '#3a3a44', dark: '#18181e', mid: '#2a2a33', hi: '#9aa0b4', eye: '#39ff88' }
+  },
+  {
+    id: 'gold',
+    name: '鎏金尊',
+    desc: '荣耀黄金战甲',
+    price: 220,
+    colors: { body: '#d4af37', dark: '#8a6d00', mid: '#b8962a', hi: '#fff4c4', eye: '#ff4444' }
+  }
+];
+
 
 module.exports = {
   DEBUG, CANVAS_W, CANVAS_H, MOBILE_VIEW_BOOST, MOBILE_ENTITY_SCALE, ROBOT_SCALE,
   WORLD_W, WORLD_H, TILE, AI_COUNT, PLAYER_SPEED, AI_SPEED, PUNCH_RANGE,
   PUNCH_COOLDOWN, STUN_DURATION, CAMERA_SMOOTH, MAX_ROUNDS, MAX_ONLINE_PLAYERS,
-  CLOUD_ENV, COLORS, PLAYER_BINDS
+  CLOUD_ENV, COLORS, PLAYER_BINDS, SKINS
 };

@@ -369,5 +369,78 @@ exports.main = async (event) => {
   if (action === 'pullInputs') return pullInputs(event);
   if (action === 'bindCode') return bindLockstepCode(event);
   if (action === 'resolveCode') return resolveLockstepCode(event);
+  if (action === 'matchPublish') return matchPublish(event);
+  if (action === 'matchClaim') return matchClaim(event);
+  if (action === 'matchRemove') return matchRemove(event);
   return { ok: false, error: '未知操作' };
 };
+
+/* ---------------- 在线匹配池（自动匹配用） ---------------- */
+
+const MATCH_POOL = 'boxing_match_pool';
+const MATCH_TTL_MS = 90 * 1000;
+
+function matchDocId(accessInfo) {
+  const s = String(accessInfo || '');
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  }
+  return 'm' + h.toString(36) + (s.length % 97).toString(36);
+}
+
+/** 房主发布/心跳续期匹配池条目（携带 levelId，匹配按关卡过滤） */
+async function matchPublish(event) {
+  const accessInfo = String(event.accessInfo || '').trim();
+  if (!accessInfo) return { ok: false, error: 'accessInfo 为空' };
+  const levelId = String(event.levelId || 'plaza').trim() || 'plaza';
+  try {
+    await db.collection(MATCH_POOL).doc(matchDocId(accessInfo)).set({
+      data: {
+        accessInfo,
+        levelId,
+        type: 'match_pool',
+        createdAt: Date.now(),
+        expireAt: Date.now() + MATCH_TTL_MS
+      }
+    });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || '发布失败，请创建集合 boxing_match_pool' };
+  }
+}
+
+/** 匹配者认领：取该关卡最早的未过期条目并删除（删除成功即认领成功，防抢占） */
+async function matchClaim(event) {
+  const now = Date.now();
+  const levelId = String(event.levelId || 'plaza').trim() || 'plaza';
+  try {
+    const res = await db.collection(MATCH_POOL)
+      .where({ levelId, expireAt: db.command.gt(now) })
+      .orderBy('createdAt', 'asc')
+      .limit(1)
+      .get();
+    const list = (res && res.data) || [];
+    if (!list.length) return { ok: true };
+    const doc = list[0];
+    try {
+      await db.collection(MATCH_POOL).doc(doc._id).remove();
+    } catch (_) {
+      // 被并发认领抢走 → 视为池空，让客户端 fallback / 自建房
+      return { ok: true };
+    }
+    return { ok: true, accessInfo: String(doc.accessInfo || '') };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || '读取失败' };
+  }
+}
+
+/** 房主移除自己的池条目（开局成功/离开房间） */
+async function matchRemove(event) {
+  const accessInfo = String(event.accessInfo || '').trim();
+  if (!accessInfo) return { ok: true };
+  try {
+    await db.collection(MATCH_POOL).doc(matchDocId(accessInfo)).remove();
+  } catch (_) { /* 不存在即已清理 */ }
+  return { ok: true };
+}

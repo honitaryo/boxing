@@ -34,10 +34,17 @@ function main() {
       });
     }
 
+    // 前后台切换：联机帧同步需要感知挂起
+    // （切后台时上报静止输入；回前台重置插值基线，丢帧由 frameId 连续性守卫补帧）
+    if (wx.onHide) {
+      wx.onHide(() => game.onAppHide());
+    }
+
     // 从分享卡片进入：解析短码加入房间
     if (wx.onShow) {
       wx.onShow((res) => {
         if (!game.gameLoopId) game._ensureLoop();
+        game.onAppShow();
         const q = (res && res.query) || {};
         if ((q.join || q.accessInfo) && game.state === 'menu') {
           game.tryJoinFromQuery(q);

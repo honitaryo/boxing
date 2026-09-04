@@ -1,4 +1,4 @@
-const { WORLD_W, WORLD_H, PLAYER_SPEED, PUNCH_RANGE, MAX_ROUNDS, COLORS, MAX_ONLINE_PLAYERS } = require('./config');
+const { WORLD_W, WORLD_H, PLAYER_SPEED, PUNCH_RANGE, MAX_ROUNDS, COLORS, MAX_ONLINE_PLAYERS, SKINS } = require('./config');
 const { InputManager } = require('./input');
 const { Entity } = require('./entity');
 const { AIController } = require('./ai');
@@ -13,8 +13,18 @@ const { mulberry32, SeedRng } = require('./utils');
 /** 联机回合结束展示时长（按逻辑帧，约 2.8s） */
 const LOCKSTEP_END_FRAMES = Math.max(1, Math.round(2800 / FRAME_INTERVAL));
 const IDLE_INPUT = { vx: 0, vy: 0, punch: false };
+/** 追平/快进后的平滑滑行时长：从追平前绘制位置滑向权威位置，
+ *  替代硬吸附瞬移，消除「等待冻结→瞬间跳变」的顿挫感 */
+const RESYNC_GLIDE_MS = 260;
+/** 等帧同步期（缺口等待/补帧中）本地绘制预测上限（约 6 逻辑帧 ≈ 200ms）：
+ *  本地角色保持跟手，恢复后由预测收敛自然回吸到权威位置 */
+const SYNC_PREDICT_MAX_STEPS = LOCKSTEP_DT * 6;
 /** 联机 NPC 数量：过多会导致每逻辑帧碰撞/AI 尖峰卡顿 */
 const ONLINE_AI_COUNT = 12;
+/** 联机渲染平滑系数：AI/对手的插值点做阻尼追踪（非直接吸附），
+ *  消除逻辑帧到达抖动 / 渲染帧率波动造成的观感抖动；
+ *  与本地玩家 _predictLocalDraw 的 smooth 阻尼一致 */
+const RENDER_SMOOTH = 0.5;
 
 function makeInputSlot() {
   return { vx: 0, vy: 0, punch: false };
@@ -53,6 +63,7 @@ class Game {
     this.players = [];
     this.aiControllers = [];
     this.state = 'menu';
+    this._initShop();
     this.round = 1;
     this.scores = [0, 0, 0, 0];
     this.playerCount = 1;
@@ -71,7 +82,9 @@ class Game {
     this.netSeed = 0;
     this.frameId = 0;
     this._logicAt = 0;
+    this._frameAdvanced = false; // 逻辑帧已推进标记：插值窗口「爬满才推进」防回跳
     this._interpAlpha = 1;
+    this._glideT0 = 0;
     this._handlingAbort = false;
     this._seedRng = new SeedRng(0);
     this._aiRng = new SeedRng(0);
@@ -251,12 +264,19 @@ class Game {
       if (this.state === 'menu') {
         if (hit.id === 'start') {
           this.startLocal(1, this.ui.selectedLevelId);
-        } else if (hit.id === 'host') {
-          this._createOnlineRoom();
-        } else if (hit.id === 'join') {
-          this._promptJoinRoom();
+        } else if (hit.id === 'match') {
+          this._startAutoMatch();
+        } else if (hit.id === 'shop') {
+          this.openShop();
         } else if (hit.levelId) {
           this.ui.selectLevel(hit.levelId);
+        }
+      } else if (this.state === 'shop') {
+        if (hit.id === 'shop_back') {
+          this._backToMenuFromShop();
+        } else if (hit.skinId) {
+          const next = this._handleShopTap(hit.skinId);
+          this.ui.setShop(next);
         }
       } else if (this.state === 'lobby') {
         if (hit.id === 'match_start') this._startOnlineMatch();
@@ -352,101 +372,40 @@ class Game {
     }
   }
 
-  async _createOnlineRoom() {
+  async _startAutoMatch() {
     try {
       const net = this._getNetwork();
       this.state = 'lobby';
       this.ui.setLobby({
-        code: '.....',
-        isHost: true,
-        players: [{ slot: 0, name: 'P1' }],
+        code: '匹配中',
+        isHost: false,
+        players: [],
         levelId: this.ui.selectedLevelId
       });
-      await net.createRoom(this.ui.selectedLevelId, 'P1');
-      // 建房成功后提示短码（不自动调剪贴板，避免无手势失败）
-      const code = net.code;
-      if (code && wx.showModal) {
-        wx.showModal({
-          title: '房间已创建',
-          content: `房间码：${code}\n\n点「复制房间码」或「转发好友」发给同伴`,
-          confirmText: '复制房间码',
-          cancelText: '关闭',
-          success: (r) => {
-            if (r.confirm) this._copyRoomCode();
-          }
+      this.ui.setNetStatus('正在匹配玩家…');
+      const res = await net.autoMatch(this.ui.selectedLevelId, 'P1');
+      // 无人等待 → 本机成为房主等待匹配（满 2 人后由房主点「开始对战」）
+      if (res && res.host) {
+        this.ui.setLobby({
+          code: net.shortCode || net.code || '匹配中',
+          isHost: true,
+          matching: true,
+          players: net.members,
+          levelId: this.ui.selectedLevelId
         });
       }
     } catch (err) {
-      console.error('[createRoom]', err);
-      const msg = (err && (err.errMsg || err.message)) || '创建房间失败';
+      console.error('[autoMatch]', err);
+      const msg = (err && (err.errMsg || err.message)) || '匹配失败';
       this.state = 'menu';
       this.ui.setMenu();
       this.ui.setNetStatus(msg);
       if (typeof wx !== 'undefined' && wx.showModal) {
-        wx.showModal({ title: '创建房间失败', content: String(msg).slice(0, 500), showCancel: false });
+        wx.showModal({ title: '在线匹配失败', content: String(msg).slice(0, 500), showCancel: false });
       } else if (typeof wx !== 'undefined' && wx.showToast) {
         wx.showToast({ title: String(msg).slice(0, 20), icon: 'none', duration: 3000 });
       }
     }
-  }
-
-  _promptJoinRoom() {
-    if (typeof wx === 'undefined' || !wx.showModal) {
-      this.ui.setNetStatus('当前环境不支持输入房间码');
-      return;
-    }
-    const doJoin = async (code) => {
-      const trimmed = String(code || '').trim();
-      if (!trimmed) {
-        if (wx.showToast) wx.showToast({ title: '请输入房间码', icon: 'none' });
-        return;
-      }
-      try {
-        const net = this._getNetwork();
-        this.state = 'lobby';
-        this.ui.setLobby({
-          code: trimmed.toUpperCase(),
-          isHost: false,
-          players: [],
-          levelId: this.ui.selectedLevelId
-        });
-        this.ui.setNetStatus('正在加入…');
-        await net.joinRoom(trimmed, '玩家');
-        this.ui.setNetStatus('已加入 · 等待房主开始');
-      } catch (err) {
-        console.error('[joinRoom]', err);
-        this.state = 'menu';
-        this.ui.setMenu();
-        const msg = (err && (err.errMsg || err.message)) || '加入失败';
-        this.ui.setNetStatus(msg);
-        if (wx.showModal) {
-          wx.showModal({ title: '加入失败', content: String(msg).slice(0, 500), showCancel: false });
-        }
-      }
-    };
-
-    wx.showModal({
-      title: '加入房间',
-      editable: true,
-      placeholderText: '输入6位房间码，如 AB3K7P',
-      success: async (res) => {
-        if (!res.confirm) return;
-        let code = (res.content || '').trim();
-        // 输入为空时尝试读剪贴板
-        if (!code && wx.getClipboardData) {
-          try {
-            const clip = await new Promise((resolve, reject) => {
-              wx.getClipboardData({
-                success: (r) => resolve((r && r.data) || ''),
-                fail: reject
-              });
-            });
-            code = String(clip || '').trim();
-          } catch (_) { /* ignore */ }
-        }
-        await doJoin(code);
-      }
-    });
   }
 
   async _startOnlineMatch() {
@@ -650,6 +609,8 @@ class Game {
         p.penalty = 0;
         p.meta = {};
         p.isLocal = this.networkMode && i === this.mySlot;
+        // 仅本地玩家应用皮肤；对手玩家/NPC 不设置 → 渲染默认皮肤（他人视角不可见）
+        if (i === this.mySlot) p.skin = this._getCurrentSkinPalette();
         this.entities.push(p);
         this.players.push(p);
       }
@@ -704,7 +665,10 @@ class Game {
     } finally {
       Math.random = origRandom;
     }
-    this._logicAt = Date.now();
+    // 不在此处重置 _logicAt（若每帧到达都重置为当前墙钟，rAF 与 33ms 逻辑帧
+    // 相位错开会造成插值 alpha 骤降 → 实体回退抖动）。改为标记新帧已到，
+    // 由 _updateLockstepVisuals 在插值「爬满」后再推进窗口起点，保证单调平滑。
+    this._frameAdvanced = true;
   }
 
   /** 单帧模拟；dt 为相对单人一帧的时间倍率 */
@@ -943,6 +907,17 @@ class Game {
       if (adj > maxScore) { maxScore = adj; winnerIdx = i; tie = false; }
       else if (adj === maxScore) tie = true;
     }
+    // 行情结金币（仅本机视角）：冠军 +150，平局 +50，否则 +20
+    let reward = 0;
+    if (tie || winnerIdx < 0) {
+      reward = 50;
+    } else if (winnerIdx === this.mySlot) {
+      reward = 150;
+    } else {
+      reward = 20;
+    }
+    this._rewardCoins(reward);
+    if (reward > 0) this.showToast(`本局金币 +${reward}`);
     if (tie || winnerIdx < 0) {
       this.ui.showBanner('最终平局!', '#fff');
     } else {
@@ -987,7 +962,7 @@ class Game {
     }
 
     const ctx = this.bctx;
-    if (this.state === 'menu' || this.state === 'lobby') {
+    if (this.state === 'menu' || this.state === 'lobby' || this.state === 'shop') {
       this.ui.draw(ctx);
     } else {
       this.renderer.render(this.map, this.entities, this.players, this.level, this);
@@ -1005,28 +980,67 @@ class Game {
    * 联机画面：他人插值/短外推；本地角色按摇杆即时预测（只影响绘制，不改权威状态）
    */
   _updateLockstepVisuals() {
-    const elapsed = this._logicAt ? (Date.now() - this._logicAt) : 0;
-    const alpha = Math.min(2, elapsed / FRAME_INTERVAL);
+    const now = Date.now();
+    let elapsed = this._logicAt ? (now - this._logicAt) : 0;
+    let alpha = Math.min(2, elapsed / FRAME_INTERVAL);
+    // 插值窗口推进：仅当本段插值已爬满（elapsed>=FRAME_INTERVAL）且期间有
+    // 新逻辑帧到达时，才把窗口起点对齐到当前、从新 prev→x 重新爬升。
+    // 这样绘制位置单调前进不回退，消除 NPC/对手移动时的抖动；
+    // 等帧（无新帧）时保留 alpha>1 的外推分支。
+    if (this._frameAdvanced && elapsed >= FRAME_INTERVAL) {
+      this._logicAt = now;
+      elapsed = 0;
+      alpha = 0;
+    }
+    this._frameAdvanced = false;
     const local = this.players[this.mySlot];
+
+    // 追平平滑滑行：从追平前的绘制位置滑向权威位置（smoothstep 缓动），
+    // 替代「等待冻结→瞬间跳变」的硬吸附；期间逻辑帧照常推进，滑行
+    // 目标实时跟随权威坐标，结束时无缝交还常规插值
+    let glideK = 0;
+    if (this._glideT0) {
+      glideK = (now - this._glideT0) / RESYNC_GLIDE_MS;
+      if (glideK >= 1) {
+        this._glideT0 = 0;
+        glideK = 0;
+        for (let i = 0; i < this.entities.length; i++) {
+          this.entities[i]._glideFromX = null;
+        }
+      } else {
+        glideK = glideK * glideK * (3 - 2 * glideK);
+      }
+    }
 
     for (let i = 0; i < this.entities.length; i++) {
       const e = this.entities[i];
       if (e === local) continue;
 
+      if (glideK > 0 && e._glideFromX != null) {
+        e.drawX = e._glideFromX + (e.x - e._glideFromX) * glideK;
+        e.drawY = e._glideFromY + (e.y - e._glideFromY) * glideK;
+        continue;
+      }
+
+      let tx, ty;
       if (alpha <= 1) {
-        e.syncDraw(alpha);
+        tx = e.prevX + (e.x - e.prevX) * alpha;
+        ty = e.prevY + (e.y - e.prevY) * alpha;
       } else {
         // 等帧时外推最多 1 帧，减少停住再跳动的顿挫感
         const t = Math.min(1, alpha - 1);
         const speed = Math.hypot(e.vx, e.vy);
         if (speed > 0.1) {
-          e.drawX = e.x + e.vx * LOCKSTEP_DT * t;
-          e.drawY = e.y + e.vy * LOCKSTEP_DT * t;
+          tx = e.x + e.vx * LOCKSTEP_DT * t;
+          ty = e.y + e.vy * LOCKSTEP_DT * t;
         } else {
-          e.drawX = e.x;
-          e.drawY = e.y;
+          tx = e.x;
+          ty = e.y;
         }
       }
+      // 阻尼追踪插值点：避免绘制坐标直接吸附到每帧跳动的插值点造成抖动
+      e.drawX = e.drawX != null ? e.drawX + (tx - e.drawX) * RENDER_SMOOTH : tx;
+      e.drawY = e.drawY != null ? e.drawY + (ty - e.drawY) * RENDER_SMOOTH : ty;
     }
 
     if (local) this._predictLocalDraw(local, elapsed);
@@ -1046,8 +1060,11 @@ class Game {
     let input = this.input.peekVector(0);
     input = this.level.filterPlayerInput(p, input, this) || input;
 
-    // 预测最多约 1 逻辑帧，减轻每 rAF 碰撞开销
-    const maxSteps = LOCKSTEP_DT;
+    // 预测上限约 1 逻辑帧，减轻每 rAF 碰撞开销；
+    // 等帧同步期（缺口等待/补帧中）放宽：本地角色继续跟手（只影响绘制），
+    // 帧恢复后由 smooth 收敛自然回吸到权威位置，等待期不再整屏冻结
+    const syncing = !!(this.network && this.network.isSyncing && this.network.isSyncing());
+    const maxSteps = syncing ? SYNC_PREDICT_MAX_STEPS : LOCKSTEP_DT;
     const steps = Math.min(maxSteps, Math.max(0, elapsedMs / LOCAL_FRAME_MS));
 
     let x = p.x + (input.vx || 0) * PLAYER_SPEED * steps;
@@ -1081,11 +1098,23 @@ class Game {
           this.input.commitNetworkInput();
         }
         const frames = this.network.pollLogicFrames();
+        // 补帧无望时的快进对齐（如切后台但连接未被判离线）：
+        // 平滑滑行到权威坐标，避免按挂起前的时间戳外插造成撕裂/瞬移感
+        if (this.network.needResync) {
+          this.network.needResync = false;
+          this._startResyncGlide();
+          this._logicAt = Date.now();
+        }
+        let consumed = 0;
         for (let i = 0; i < frames.length; i++) {
           const fr = frames[i];
           if (!fr) continue;
           this.stepNetworkFrame(fr.frameId, fr.inputs);
+          consumed++;
         }
+        // 单拍吞下大积压（补帧分批到达/快进后）：同样滑行过渡，
+        // 补帧分多批到达时每批一次平滑追赶，避免多段「冻结→跳变」
+        if (consumed >= 4) this._startResyncGlide();
         if (this.state === 'playing') {
           this._updateLockstepVisuals();
         }
@@ -1110,6 +1139,43 @@ class Game {
     this.gameLoop();
   }
 
+  /** 追平/快进/大积压吞帧后的平滑过渡：记录各实体当前绘制位置，
+   *  随后由 _updateLockstepVisuals 在 RESYNC_GLIDE_MS 内 smoothstep
+   *  滑向权威位置，替代硬吸附的瞬移；prev 基线同步对齐到权威坐标，
+   *  避免滑行结束交还常规插值时回跳 */
+  _startResyncGlide() {
+    this._glideT0 = Date.now();
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
+      e._glideFromX = e.drawX != null ? e.drawX : e.x;
+      e._glideFromY = e.drawY != null ? e.drawY : e.y;
+      e.prevX = e.x;
+      e.prevY = e.y;
+    }
+  }
+
+  /** 切后台（wx.onHide）：联机时立即上报静止输入，避免各端沿用旧摇杆方向让我们“滑行” */
+  onAppHide() {
+    if (this.network && this.networkMode && this.lockstep) {
+      this.network.onAppHide();
+    }
+  }
+
+  /** 回前台（wx.onShow）：重置插值/预测基线，避免按挂起时长错误外推；
+   *  挂起期间漏掉的帧由 network 的 frameId 连续性守卫自动触发补帧。 */
+  onAppShow() {
+    if (!this.networkMode || !this.lockstep) return;
+    if (this.network) this.network.onAppShow();
+    // 画面直接吸附到权威坐标，防止按挂起前的 elapsed 外推出瞬移
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
+      e.savePrev();
+      e.drawX = e.x;
+      e.drawY = e.y;
+    }
+    this._logicAt = Date.now();
+  }
+
   showToast(text) {
     if (this._toastTimer) { clearTimeout(this._toastTimer); this._toastTimer = null; }
     this.ui.showBanner(text, '#ffe66d');
@@ -1117,6 +1183,82 @@ class Game {
       this.ui.hideBanner();
       this._toastTimer = null;
     }, 1800);
+  }
+
+  // ==== 皮肤市场：本地状态与持久化 ====
+  _initShop() {
+    // 默认：初始 300 金币，仅拥有「原厂白」
+    this._shop = { coins: 300, owned: ['default'], equipped: 'default' };
+    try {
+      const raw = typeof wx !== 'undefined' ? wx.getStorageSync('boxing_shop') : '';
+      if (raw && raw.coins != null) {
+        const owned = Array.isArray(raw.owned) ? raw.owned : ['default'];
+        if (owned.indexOf('default') < 0) owned.push('default');
+        this._shop = {
+          coins: Math.max(0, raw.coins | 0),
+          owned,
+          equipped: SKINS.some(s => s.id === raw.equipped && owned.indexOf(s.id) >= 0)
+            ? raw.equipped
+            : 'default'
+        };
+      }
+    } catch (e) { /* 忽略存储异常 */ }
+  }
+
+  _saveShop() {
+    try {
+      if (typeof wx !== 'undefined') wx.setStorageSync('boxing_shop', this._shop);
+    } catch (e) { /* 忽略存储异常 */ }
+  }
+
+  /** 当前装备皮肤对象（含 colors），用于本地玩家实体 */
+  _getCurrentSkinPalette() {
+    const s = SKINS.find(x => x.id === this._shop.equipped);
+    return s || SKINS[0];
+  }
+
+  _getSkinById(id) {
+    return SKINS.find(s => s.id === id) || null;
+  }
+
+  /** 市场点选：未拥有→购买并装备（金币不足返回 {ok:false,reason}）；
+   *  已拥有→装备。返回最新 shop 状态供 UI 刷新。 */
+  _handleShopTap(skinId) {
+    const skin = this._getSkinById(skinId);
+    if (!skin) return this._shop;
+    const owned = this._shop.owned.indexOf(skinId) >= 0;
+    if (!owned && skin.price > 0) {
+      if (this._shop.coins < skin.price) {
+        return { ...this._shop, error: '金币不足' };
+      }
+      this._shop.coins -= skin.price;
+      this._shop.owned.push(skinId);
+    }
+    this._shop.equipped = skinId;
+    this._saveShop();
+    return this._shop;
+  }
+
+  /** 本机战绩结算金币（本地视角） */
+  _rewardCoins(amount) {
+    if (amount <= 0) return;
+    this._shop.coins += amount;
+    this._saveShop();
+    if (typeof wx !== 'undefined' && wx.vibrateShort) {
+      try { wx.vibrateShort({ type: 'light' }); } catch (_) {}
+    }
+  }
+
+  /** 进入皮肤市场 */
+  openShop() {
+    this.state = 'shop';
+    this.ui.setShop(this._shop);
+  }
+
+  /** 市场回到主菜单 */
+  _backToMenuFromShop() {
+    this.state = 'menu';
+    this.ui.setMenu();
   }
 
   async returnToMenu() {
